@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Post Jarvis's work status to the deskbot (ntfy.sh topic from ntfy_topic.txt next to this script).
-# Modified for the Jarvis Deskbot fork. The filename is still mina_status.sh.
-# usage: mina_status.sh <thinking|typing|wait|done|idle> "short text"
+# usage: jarvis_status.sh <thinking|typing|wait|done|idle> "short text"
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 TOPIC="$(tr -d ' \r\n' < "$DIR/ntfy_topic.txt")"

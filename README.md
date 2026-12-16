@@ -8,7 +8,7 @@ Jarvis is calm, precise, and a little dry. He addresses you as "Sir" and keeps r
 python3 firmware/voice_buddy/gen_persona.py
 ```
 
-Upstream ships no generator; `gen_persona.py` reproduces the same one-literal-per-line header. The spoken voice id is `eve`, set by `XAI_VOICE` in `firmware/voice_buddy/voice.h`. That is the only voice upstream names. Grok's other built-in ids (`ara`, `rex`, `sal`, `leo`, and newer ones listed in the [xAI voice docs](https://docs.grok.com/developers/model-capabilities/audio/voice)) are selected by changing that macro. `leo` is the closer British match if you want to experiment; this tree leaves upstream's `eve` in place.
+Upstream ships no generator; `gen_persona.py` reproduces the same one-literal-per-line header. The spoken voice is `leo` (`XAI_VOICE` in `firmware/voice_buddy/voice.h`): the [xAI voice list](https://docs.grok.com/developers/model-capabilities/audio/voice) describes it as an authoritative, strong British accent, which is the British male match. `eve` is also British, and upbeat. Playback speed is `0.9` (`audio.output.speed`, range 0.7 to 1.5) so the delivery sits a little under normal. The realtime session has no separate style field.
 
 ## Hardware
 
@@ -45,7 +45,7 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli 1.5.1, esp32 core 3.3.10, and the Waveshare `GFX_Library_for_Arduino` 1.6.4 plus `SensorLib` 0.3.1 libraries succeeds on this tree: about 1.28 MB, 40% of the 3 MB app partition. The same sketch also compiles with `ENABLE_NTFY=1` (about 1.28 MB).
+A compile of `firmware/voice_buddy` with arduino-cli 1.5.1, esp32 core 3.3.10, and the Waveshare `GFX_Library_for_Arduino` 1.6.4 plus `SensorLib` 0.3.1 libraries succeeds on this tree: 1,277,631 bytes, 40% of the 3 MB app partition.
 
 ## Transcript webhook and ntfy
 
@@ -66,13 +66,13 @@ These two optional paths are the bridge from the deskbot back to the main Jarvis
 
 `jarvis` is the assistant's spoken transcript (upstream called this field `mina`). `t` is seconds from the start of the session. Point `SUMMARY_URL_S` at whatever receives transcripts for the main Jarvis assistant.
 
-**Work-status feed (`ntfy.h`).** Off by default (`ENABLE_NTFY` is `0` in `voice_buddy.ino`). Set it to `1` and put your topic in `NTFY_TOPIC_S`. If `ntfy_topic.h` exists (from `ntfy_topic.txt` via `python3 gen_topic.py`), that topic wins instead. The board then keeps a long-lived `https://ntfy.sh/<topic>/json` stream open and draws `thinking`, `typing`, `wait`, `done`, or `idle` on the status band. `firmware/voice_buddy/mina_status.sh` posts those messages:
+**Work-status feed (`ntfy.h`).** Off by default (`ENABLE_NTFY` is `0` in `voice_buddy.ino`). Set it to `1` and put your topic in `NTFY_TOPIC_S`. If `ntfy_topic.h` exists (from `ntfy_topic.txt` via `python3 gen_topic.py`), that topic wins instead. The board then keeps a long-lived `https://ntfy.sh/<topic>/json` stream open and draws `thinking`, `typing`, `wait`, `done`, or `idle` on the status band. `firmware/voice_buddy/jarvis_status.sh` posts those messages:
 
 ```bash
-./firmware/voice_buddy/mina_status.sh thinking "Checking the calendar, Sir."
+./firmware/voice_buddy/jarvis_status.sh thinking "Checking the calendar, Sir."
 ```
 
-The main Jarvis assistant can publish on that topic while it works, and the deskbot shows it. The script still has its upstream filename.
+The main Jarvis assistant can publish on that topic while it works, and the deskbot shows it.
 
 ## Layout
 

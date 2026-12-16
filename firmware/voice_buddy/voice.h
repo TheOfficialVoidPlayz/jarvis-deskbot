@@ -13,7 +13,8 @@
 
 #define XAI_HOST          "api.x.ai"
 #define XAI_MODEL         "grok-voice-latest"
-#define XAI_VOICE         "eve"
+#define XAI_VOICE         "leo"   // authoritative British male; eve is upbeat British, the other built-ins are not labelled British
+#define XAI_SPEED         "0.9"   // audio.output.speed is 0.7..1.5 (1.0 normal); a touch slower for a measured pace
 #define IDLE_CLOSE_MS     15000   // close the socket after 15 s idle (no user speech, no reply playing) -- cost control
 #define PREROLL_BYTES     (16000 * 2 * 3 / 2)   // keep 1.5 s of mic audio while closed, sent after (re)connect
 #define UPLINK_BYTES      2048    // 64 ms per binary frame
@@ -34,12 +35,12 @@ static char convId[64] = "";
 static void setState(VState s) { if (state != s) { state = s; stateMs = millis(); Serial.printf("state: %s\n", VS_NAME[s]); } }
 
 // ---------------- transcript hooks (phase 2: Page logging / Jarvis hand-off) ----------------
-static String userText, minaText;
+static String userText, jarvisText;
 // Called once per finished turn with the final user transcript and Jarvis's spoken transcript.
-// Phase 2: queue {millis, userText, minaText} here and POST it to the logging webhook / Page.
-static void onTurnComplete(const String &user, const String &mina) {
-  Serial.printf("turn: user=\"%s\" | jarvis=\"%s\"\n", user.c_str(), mina.c_str());
-  summary::addTurn(user, mina);   // session transcript -> webhook on close
+// Phase 2: queue {millis, userText, jarvisText} here and POST it to the logging webhook / Page.
+static void onTurnComplete(const String &user, const String &jarvis) {
+  Serial.printf("turn: user=\"%s\" | jarvis=\"%s\"\n", user.c_str(), jarvis.c_str());
+  summary::addTurn(user, jarvis);   // session transcript -> webhook on close
 }
 // Function tools (session.update "tools"). Outputs are queued here and sent, followed by ONE response.create,
 // when the response that carried the call(s) is done (avoids "active response" errors; handles parallel calls).
@@ -133,13 +134,13 @@ static void jesc(String &o, const char *s) {
 }
 
 static bool sendSessionUpdate() {
-  String j; j.reserve(4096);
+  String j; j.reserve(6144);
   j += "{\"type\":\"session.update\",\"session\":{\"voice\":\"" XAI_VOICE "\",\"instructions\":\"";
   jesc(j, JARVIS_INSTRUCTIONS);
   j += "\",\"turn_detection\":{\"type\":\"server_vad\"},\"reasoning\":{\"effort\":\"none\"},\"resumption\":{\"enabled\":true},"
        "\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\","
        "\"transcription\":{\"model\":\"grok-transcribe\"}},"
-       "\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\"}},"
+       "\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\",\"speed\":" XAI_SPEED "}},"
        "\"tools\":[{\"type\":\"function\",\"name\":\"move_servo\","
        "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
        "e.g. '모터 0번 움직여봐' or 'move motor 1'. Default action is wiggle (center, +25, -25, center). Motion is limited to +/-30 degrees from center.\","
@@ -188,16 +189,16 @@ static void handleEvent(const char *js) {
   } else if (!strcmp(t, "conversation.item.input_audio_transcription.completed")) {
     String x; if (jstr(js, "transcript", x) && x != userText) { userText = x; }
   } else if (!strcmp(t, "response.created")) {
-    dropAudio = false; responseActive = true; audio::drainAll = false; minaText = ""; firstAudio = true; lastRx = millis();
+    dropAudio = false; responseActive = true; audio::drainAll = false; jarvisText = ""; firstAudio = true; lastRx = millis();
     audio::respStart = true; rsDownGapMax = 0; lastDownMs = 0;
     if (state != VS_TALKING) setState(VS_THINKING);
   } else if (!strcmp(t, "response.output_audio_transcript.done")) {
-    jstr(js, "transcript", minaText);
+    jstr(js, "transcript", jarvisText);
   } else if (!strcmp(t, "response.function_call_arguments.done")) {
     String n, id, a; jstr(js, "name", n); jstr(js, "call_id", id); jstr(js, "arguments", a); onFunctionCall(n, id, a);
   } else if (!strcmp(t, "response.done")) {
     responseActive = false; audio::drainAll = true; lastActivity = millis();
-    onTurnComplete(userText, minaText);
+    onTurnComplete(userText, jarvisText);
     if (pendingFnCount) {                    // tool outputs first, then a single response.create so Jarvis confirms
       int sent = 0, start = 0;
       for (int i = 0; i < (int)pendingFnOut.length(); i++) if (pendingFnOut[i] == '\x01') {

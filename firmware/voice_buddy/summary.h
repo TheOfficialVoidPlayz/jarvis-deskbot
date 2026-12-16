@@ -36,10 +36,10 @@ static void sessionStart() {
   else snprintf(started, sizeof(started), "uptime-%lus", (unsigned long)(millis() / 1000));
 }
 
-static void addTurn(const String &user, const String &mina) {
+static void addTurn(const String &user, const String &jarvis) {
   if (!active || !buf) return;
-  String f; f.reserve(user.length() + mina.length() + 48);
-  f += "{\"user\":\""; esc(f, user); f += "\",\"jarvis\":\""; esc(f, mina); f += "\",\"t\":"; f += String((millis() - startMs) / 1000); f += "}";
+  String f; f.reserve(user.length() + jarvis.length() + 48);
+  f += "{\"user\":\""; esc(f, user); f += "\",\"jarvis\":\""; esc(f, jarvis); f += "\",\"t\":"; f += String((millis() - startMs) / 1000); f += "}";
   if (f.length() + 1 > SUM_CAP) return;                                   // single giant turn: skip
   while (len && len + f.length() + 1 > SUM_CAP) {                         // drop oldest turns
     char *s = (char *)memchr(buf, SUM_SEP, len);
