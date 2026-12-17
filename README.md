@@ -10,6 +10,64 @@ python3 firmware/voice_buddy/gen_persona.py
 
 Upstream ships no generator; `gen_persona.py` reproduces the same one-literal-per-line header. The spoken voice is `leo` (`XAI_VOICE` in `firmware/voice_buddy/voice.h`): the [xAI voice list](https://docs.grok.com/developers/model-capabilities/audio/voice) describes it as an authoritative, strong British accent, which is the British male match. `eve` is also British, and upbeat. Playback speed is `0.9` (`audio.output.speed`, range 0.7 to 1.5) so the delivery sits a little under normal. The realtime session has no separate style field.
 
+## Face
+
+The round display is a J.A.R.V.I.S. HUD: a black field (so the AMOLED pixels stay off), cyan `#00E5FF` rings and tick marks, and two glowing eyes that carry the expression. The renderer is `firmware/voice_buddy/hud.h`. It keeps the static bezel as a luminance plate in PSRAM and each frame only repaints the eyes, mouth, and the arc segments that moved, so the audio tasks keep the CPU. There is no LVGL in this sketch; the panel is driven by Arduino_GFX with partial updates. Entering sleepy or error repaints the whole disc once, because the bezel itself dims or turns amber.
+
+Expressions ease into each other. Blinks, a slow breathing glow, glancing, and the ring rotation keep running on top of that.
+
+| Expression | When you see it | What it does |
+| --- | --- | --- |
+| `idle` | Voice idle, and while waking (boot / connecting, eyes scanning) | Breathing glow, random blinks, slow ring rotation, the occasional glance |
+| `listening` | Server VAD hears you | Eyes widen. Side bars and the rings follow the mic level (`audio::micLevel`) |
+| `thinking` | Waiting on a reply, or an ntfy `thinking` status | Eyes narrow and look up, arcs spin, three dots |
+| `talking` | Speaker is playing the reply | Eyes and the mouth waveform follow playback amplitude |
+| `happy` | End of a reply, or an ntfy `done` | `^ ^` eyes and a small bounce |
+| `sleepy` | 45 s with nothing said (`SLEEPY_AFTER_MS`), or an ntfy `wait` | Half-lids, dim bezel |
+| `surprised` | A hard shake, or set explicitly | Round eyes and a ring flash |
+| `unimpressed` | Set explicitly | Flat lids, a look to the side |
+| `error` | Wi-Fi, audio, or API failure. Alias `offline` | Same family of lids, amber instead of cyan, caption `OFFLINE` |
+
+The voice state machine picks the expression. A held mood replaces that until you clear it or start demo mode. A shake still flashes `surprised` for under a second, then the held mood or the state machine returns.
+
+**Serial** (115200), as a whole line:
+
+```text
+expr idle
+expr listening
+expr thinking
+expr talking
+expr happy
+expr sleepy
+expr surprised
+expr unimpressed
+expr error
+expr demo
+expr auto
+```
+
+`expr demo` cycles all nine. `expr auto` gives the face back to the state machine. `expr ?` prints the list. The existing single-key debug commands (`s0`, `s1`, `m`, `t`, `w`, `d`) are unchanged.
+
+**ntfy** (the work-status feed, `ENABLE_NTFY` in `voice_buddy.ino`). A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts either a work state or an expression:
+
+```bash
+./firmware/voice_buddy/jarvis_status.sh thinking "Checking the calendar, Sir."
+./firmware/voice_buddy/jarvis_status.sh happy "As you wish."
+./firmware/voice_buddy/jarvis_status.sh demo
+./firmware/voice_buddy/jarvis_status.sh auto
+```
+
+`thinking`, `typing`, `wait`, `done`, and `idle` are work states: they still drive the status band, and while the voice socket is closed they also pick the face (`thinking`, `wait` → sleepy, `done` → a short happy). Any other name above is a held expression. Sending `{"expr":"auto"}` clears it.
+
+`firmware/face_loop` is the same face with no keys and no network. It boots into `expr demo`.
+
+Preview frames of every expression, rendered by the firmware's own `hud.h`, are in [docs/hud_expressions.png](docs/hud_expressions.png) and [docs/hud_demo.gif](docs/hud_demo.gif). Regenerate them with:
+
+```bash
+g++ -O2 -std=c++17 -o /tmp/hud_preview tools/hud_preview.cpp -lm
+/tmp/hud_preview /tmp/hud_out
+```
+
 ## Hardware
 
 Per robot, same bill of materials as upstream:
@@ -45,7 +103,7 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli 1.5.1, esp32 core 3.3.10, and the Waveshare `GFX_Library_for_Arduino` 1.6.4 plus `SensorLib` 0.3.1 libraries succeeds on this tree: 1,277,631 bytes, 40% of the 3 MB app partition.
+A compile of `firmware/voice_buddy` with arduino-cli 1.6.1, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,287,479 bytes, 40% of the 3 MB app partition. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
 
 ## Transcript webhook and ntfy
 
@@ -79,7 +137,7 @@ The main Jarvis assistant can publish on that topic while it works, and the desk
 | Path | Contents |
 | --- | --- |
 | `firmware/voice_buddy` | Full firmware: face, Grok Voice, servos, optional webhook and ntfy |
-| `firmware/face_loop` | Eye animation only |
+| `firmware/face_loop` | HUD face only. Boots into `expr demo` |
 | `firmware/servo_snippet` | PCA9685 helper and the `move_servo` tool definition |
 | `firmware/ble_rssi_test` | Bluetooth RSSI test between two boards |
 | `hardware/fritzing` | Wiring diagram and parts |

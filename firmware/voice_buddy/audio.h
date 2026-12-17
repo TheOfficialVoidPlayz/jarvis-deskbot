@@ -56,7 +56,9 @@ static int chunk = 256;                     // samples per processing block (AEC
 Ring up, play;                              // uplink (16 kHz PCM16 mono), playback (same)
 static volatile bool flushPlay = false;     // set by net task on barge-in
 static volatile bool playing = false;       // speaker producing audio (incl. tail)
-static volatile float level = 0;            // 0..1 playback envelope for the mouth
+static volatile float level = 0;            // 0..1 playback envelope for the talking face
+static volatile float micLevel = 0;         // 0..1 mic envelope for the listening face
+static float micEnv = 0;
 static volatile uint32_t lastLoudPlayMs = 0;
 static volatile bool uplinkEnabled = false; // net task: session ready
 static volatile bool wakeReq = false;       // local energy wake while disconnected
@@ -197,6 +199,9 @@ static void task(void *) {
     float tgt = fminf(1.f, pr / 5000.f); env += (tgt - env) * (tgt > env ? 0.6f : 0.2f); level = env;
     // ---- uplink ----
     float mr = rms(mic, chunk), rr = rms(ref, chunk), orr = rms(out, chunk);
+    float mtgt = fminf(1.f, mr / 4000.f);   // speech peaks land near 1; the face only uses this while listening
+    micEnv += (mtgt - micEnv) * (mtgt > micEnv ? 0.45f : 0.16f);
+    micLevel = micEnv;
     refEnv = rr > refEnv ? rr : refEnv * 0.9f;            // ref peak-hold, ~150 ms decay (covers echo tail)
     stMic = fmaxf(stMic, mr); stRef = fmaxf(stRef, rr); stOut = fmaxf(stOut, orr); stRefClip = stRefClip + clip;
     bool pass = true;

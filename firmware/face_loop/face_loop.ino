@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include "Arduino_GFX_Library.h"
 #include "face.h"
+#include "hud.h"   // symlink to ../voice_buddy/hud.h (Arduino only compiles headers inside the sketch folder)
 #include <Wire.h>
 #include "SensorQMI8658.hpp"
 
@@ -35,11 +36,10 @@ Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SD
 Arduino_CO5300 *gfx = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
 
 static uint16_t *buf = nullptr;
-static face::Anim anim;
+static uint8_t *plate = nullptr;
 static face::Tilt tilt;
 static SensorQMI8658 qmi;
 static bool imuOk = false;
-static int dizzyIdx = -1;
 
 // ---- shared IMU -> render state (guarded by spinlock) ----
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -88,9 +88,12 @@ void setup() {
   buf = (uint16_t *)ps_malloc(LCD_WIDTH * LCD_HEIGHT * 2);
   if (!buf) buf = (uint16_t *)malloc(LCD_WIDTH * LCD_HEIGHT * 2);
   if (!buf) { Serial.println("framebuffer alloc failed"); while (1) delay(1000); }
-  face::rng = esp_random();
-  for (int i = 0; i < NPOSES; i++) if (!strcmp(POSES[i].name, "dizzy")) dizzyIdx = i;
-  anim.skipPose = dizzyIdx;
+  plate = (uint8_t *)ps_malloc(LCD_WIDTH * LCD_HEIGHT);
+  if (!plate) plate = (uint8_t *)malloc(LCD_WIDTH * LCD_HEIGHT);
+  if (!plate) { Serial.println("hud plate alloc failed"); while (1) delay(1000); }
+  hud::rng = esp_random();
+  hud::buildPlate(plate, LCD_WIDTH);
+  hud::command("demo");   // eyes-only build cycles every expression; "expr auto" holds idle
   Wire.begin(IIC_SDA, IIC_SCL);
   if (!qmi.begin(Wire, QMI8658_L_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
     Serial.println("ERROR: QMI8658 not found - running without tilt");
@@ -104,49 +107,66 @@ void setup() {
     sh.drift = 1.f;
     xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 3, nullptr, 0);   // core 0; loop() runs on core 1
   }
-  anim.segStart = millis();
-  Serial.println("face_loop started");
+  Serial.println("face_loop started — expr: idle listening thinking talking happy sleepy surprised unimpressed error demo auto");
 }
 
-// ---- render/push path restored from the first flash (c32b88a9): one union box, pad 1, even-aligned, 60 fps cap ----
-static int px0 = 0, py0 = 0, px1 = 0, py1 = 0;  // previous eyes' bbox
 static uint32_t frames = 0, fpsT0 = 0, lastLog = 0, accRender = 0, accPush = 0, accArea = 0;
+
+static void pushRegion(int x, int y, int w, int h) {
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > LCD_WIDTH) w = LCD_WIDTH - x;
+  if (y + h > LCD_HEIGHT) h = LCD_HEIGHT - y;
+  x &= ~1; y &= ~1; w &= ~1; h &= ~1;
+  if (w < 2 || h < 2) return;
+  hud::paint(buf, w, h, x, y);
+  gfx->draw16bitRGBBitmap(x, y, buf, w, h);
+  accArea += (uint32_t)w * (uint32_t)h;
+}
 
 void loop() {
   uint32_t t = millis();
   Shared s;
-  portENTER_CRITICAL(&mux); s = sh; sh.dizzy = false; portEXIT_CRITICAL(&mux);   // one snapshot per frame
-  if (imuOk) {
-    anim.fx = s.ox; anim.fy = s.oy; anim.rot = s.rot; anim.driftScale = s.drift;
-    if (s.dizzy && dizzyIdx >= 0) anim.forcePose = dizzyIdx;
-  }
+  portENTER_CRITICAL(&mux); s = sh; sh.dizzy = false; portEXIT_CRITICAL(&mux);
+  hud::Input in;
+  memset(&in, 0, sizeof(in));
+  in.now = t; in.base = hud::EX_IDLE;
+  if (imuOk) { in.tiltX = s.ox; in.tiltY = s.oy; in.roll = s.rot; }
+  if (s.dizzy) hud::poke(hud::EX_SURPRISED, 800, t);
   uint32_t tr0 = micros();
-  face::Eye L, R;
-  face::frame(anim, t, L, R);
-  int x0 = 9999, y0 = 9999, x1 = -9999, y1 = -9999;
-  face::bbox(L, x0, y0, x1, y1); face::bbox(R, x0, y0, x1, y1);
-  int nx0 = x0, ny0 = y0, nx1 = x1, ny1 = y1;
-  if (px1 > px0) { x0 = min(x0, px0); y0 = min(y0, py0); x1 = max(x1, px1); y1 = max(y1, py1); }
-  x0 = max(0, x0 - 1) & ~1; y0 = max(0, y0 - 1) & ~1;
-  x1 = min(LCD_WIDTH, (x1 + 2) & ~1); y1 = min(LCD_HEIGHT, (y1 + 2) & ~1);
-  int w = x1 - x0, h = y1 - y0;
-  uint32_t tp0 = micros(), tp1 = tp0;
-  if (w > 0 && h > 0) {
-    memset(buf, 0, w * h * 2);
-    face::fill(L, buf, w, h, x0, y0, face::WHITE85);
-    face::fill(R, buf, w, h, x0, y0, face::WHITE85);
-    tp0 = micros();
-    gfx->draw16bitRGBBitmap(x0, y0, buf, w, h);
-    tp1 = micros();
-    accArea += w * h;
+  hud::tick(in);
+  bool full = hud::consumeFull();
+  hud::Rect rects[16];
+  int nrect = hud::collect(rects, 16);
+  uint32_t tp0 = micros();
+  if (full) {
+    for (int y = 0; y < LCD_HEIGHT; y += 120) {
+      int bh = min(120, LCD_HEIGHT - y); bh &= ~1;
+      pushRegion(0, y, LCD_WIDTH, bh);
+    }
+  } else {
+    for (int i = 0; i < nrect; i++) pushRegion(rects[i].x, rects[i].y, rects[i].w, rects[i].h);
   }
-  px0 = nx0; py0 = ny0; px1 = nx1; py1 = ny1;
+  uint32_t tp1 = micros();
   accRender += tp0 - tr0; accPush += tp1 - tp0; frames++;
+  if (Serial.available()) {
+    static char line[32]; static uint8_t ln = 0;
+    int ch = Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      line[ln] = 0;
+      if (ln >= 5 && !strncmp(line, "expr ", 5)) {
+        const char *arg = line + 5; while (*arg == ' ') arg++;
+        if (hud::command(arg)) Serial.printf("expr: %s (%s)\n", hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : hud::EXPR_NAME[hud::overrideId()]), hud::exprName());
+        else Serial.println("expr: unknown (idle listening thinking talking happy sleepy surprised unimpressed error demo auto)");
+      }
+      ln = 0;
+    } else if (ln < sizeof(line) - 1 && ch >= 32) line[ln++] = (char)ch;
+  }
   if (t - lastLog >= 100) {
     float sec = (t - fpsT0) / 1000.f; float fps = sec > 0 ? frames / sec : 0;
-    Serial.printf("fps %.1f render %uus push %uus area %u | %s tilt %.1f %.1f roll %.1f off %.1f %.1f rot %.1f gyro %.0f gbias %.1f %.1f %.1f acc %.2f %.2f %.2f base %.2f %.2f %.2f\n",
-      fps, (unsigned)(accRender / frames), (unsigned)(accPush / frames), (unsigned)(accArea / frames),
-      imuOk ? (s.moving ? "MOVING" : "STILL") : "NOIMU", s.tx, s.ty, s.roll, anim.fx, anim.fy, s.rot * 57.2958f,
+    Serial.printf("fps %.1f expr %s render %uus push %uus area %u | %s tilt %.1f %.1f roll %.1f off %.1f %.1f rot %.1f gyro %.0f gbias %.1f %.1f %.1f acc %.2f %.2f %.2f base %.2f %.2f %.2f\n",
+      fps, hud::exprName(), (unsigned)(accRender / frames), (unsigned)(accPush / frames), (unsigned)(accArea / frames),
+      imuOk ? (s.moving ? "MOVING" : "STILL") : "NOIMU", s.tx, s.ty, s.roll, s.ox, s.oy, s.rot * 57.2958f,
       s.gyro, s.gb[0], s.gb[1], s.gb[2], s.acc[0], s.acc[1], s.acc[2], s.base[0], s.base[1], s.base[2]);
     lastLog = t; fpsT0 = t; frames = 0; accRender = accPush = accArea = 0;
   }
