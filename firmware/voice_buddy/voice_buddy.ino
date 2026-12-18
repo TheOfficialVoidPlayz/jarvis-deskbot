@@ -1,4 +1,9 @@
 // Deskbot voice firmware (phase 1) for Waveshare ESP32-S3-Touch-AMOLED-1.75.
+// Servos are optional. 1 (default): probe SDA18/SCL16 for a PCA9685 and enable motion only if it answers.
+// 0: never touch the servo bus. Face and voice work either way. Plug the driver in later and reboot.
+#ifndef ENABLE_SERVOS
+#define ENABLE_SERVOS 1
+#endif
 // Face loop + tilt (convex-lens) + dizzy-on-shake from face_loop, plus a Grok Voice realtime session ("Jarvis")
 // using the on-board ES7210 mics and ES8311 speaker. Face shows conversation states.
 // Modified for the Jarvis Deskbot fork: the spoken assistant identity is Jarvis.
@@ -138,7 +143,7 @@ void setup() {
     sh.drift = 1.f;
     xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 3, nullptr, 0);
   }
-  servo::begin();     // I2C scans (internal bus read-only) + PCA9685 on its own bus Wire1 SDA18/SCL16; nothing driven at boot; task core 1 prio 1
+  servo::begin();     // optional: one short probe of SDA18/SCL16. No task and no servo tool unless a PCA9685 answers
   if (aok) xTaskCreatePinnedToCore(audio::task, "audio", 8192, nullptr, 6, nullptr, 0);
   else { strlcpy(voice::errMsg, "audio init", sizeof(voice::errMsg)); voice::setState(VS_ERROR); }
   // prio 3 > loop()'s 1: the socket is drained as soon as data arrives (at equal prio, render+push (~30 ms/frame) delayed reads,

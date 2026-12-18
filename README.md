@@ -8,7 +8,21 @@ Jarvis is calm, precise, and a little dry. He addresses you as "Sir" and keeps r
 python3 firmware/voice_buddy/gen_persona.py
 ```
 
-Upstream ships no generator; `gen_persona.py` reproduces the same one-literal-per-line header. The spoken voice is `leo` (`XAI_VOICE` in `firmware/voice_buddy/voice.h`): the [xAI voice list](https://docs.grok.com/developers/model-capabilities/audio/voice) describes it as an authoritative, strong British accent, which is the British male match. `eve` is also British, and upbeat. Playback speed is `0.9` (`audio.output.speed`, range 0.7 to 1.5) so the delivery sits a little under normal. The realtime session has no separate style field.
+Upstream ships no generator; `gen_persona.py` reproduces the same one-literal-per-line header. It also writes two addenda: `persona_noservo.txt` (motors are not fitted) and `persona_servo.txt` (call `move_servo`). The session sends exactly one of them, chosen from whether a PCA9685 answered at boot. The spoken voice is `leo` (`XAI_VOICE` in `firmware/voice_buddy/voice.h`): the [xAI voice list](https://docs.grok.com/developers/model-capabilities/audio/voice) describes it as an authoritative, strong British accent, which is the British male match. `eve` is also British, and upbeat. Playback speed is `0.9` (`audio.output.speed`, range 0.7 to 1.5) so the delivery sits a little under normal. The realtime session has no separate style field.
+
+## No-Servo Quick Start (Face + Voice Only)
+
+The Waveshare board is enough. Servos and the PCA9685 are not required, and the firmware does not wait on them.
+
+1. Power the board from USB-C, or from the LiPo if it is already in the case. The display, microphones, and speaker are on the board.
+2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored.
+3. Compile and flash `firmware/voice_buddy` with the command in [Setup and flash](#setup-and-flash).
+
+On boot the serial log says `servo: SDA18/SCL16 idle - no PCA9685 wired, face and voice only` (or `no PCA9685 on SDA18/SCL16` if the pins answer quickly). Jarvis speaks as `leo`. The HUD follows listening, thinking, and talking. The voice session does not advertise a servo tool, and the persona tells him the motors are not fitted, so he will not offer to nod or wiggle.
+
+`firmware/face_loop` is the same face with no Wi-Fi and no key, if you only want the eyes.
+
+When the PCA9685 and the two MG90S arrive, wire the driver to SDA 18 / SCL 16 and the servos to channels 0 and 1, then reboot the same firmware. It probes that bus once, and only then adds `move_servo` and the servo paragraph to the voice session. Set `ENABLE_SERVOS` to `0` at the top of `firmware/voice_buddy/voice_buddy.ino` if you want that probe skipped entirely. The default is `1` (detect).
 
 ## Face
 
@@ -46,7 +60,7 @@ expr demo
 expr auto
 ```
 
-`expr demo` cycles all nine. `expr auto` gives the face back to the state machine. `expr ?` prints the list. The existing single-key debug commands (`s0`, `s1`, `m`, `t`, `w`, `d`) are unchanged.
+`expr demo` cycles all nine. `expr auto` gives the face back to the state machine. `expr ?` prints the list. The single-key debug commands (`s0`, `s1`, `m`, `t`, `w`, `d`) are still there. `m` injects a motor test only when a PCA9685 was found; otherwise the serial log says the test was skipped.
 
 **ntfy** (the work-status feed, `ENABLE_NTFY` in `voice_buddy.ino`). A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts either a work state or an expression:
 
@@ -103,7 +117,7 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli 1.6.1, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,287,479 bytes, 40% of the 3 MB app partition. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+A compile of `firmware/voice_buddy` with arduino-cli 1.6.1, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,287,399 bytes, 40% of the 3 MB app partition. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
 
 ## Transcript webhook and ntfy
 
