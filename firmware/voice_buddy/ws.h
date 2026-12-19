@@ -2,6 +2,7 @@
 #pragma once
 #include <NetworkClientSecure.h>
 #include "mbedtls/base64.h"
+#include "esp_heap_caps.h"
 
 struct WsClient {
   NetworkClientSecure c;
@@ -46,12 +47,25 @@ struct WsClient {
     if (strncmp(line, "HTTP/1.1 ", 9) == 0) httpStatus = atoi(line + 9);
     while (readLine(line, sizeof(line)) && line[0]) {}      // drain headers
     if (httpStatus != 101) { c.stop(); return false; }
-    open = true; return true;
+    open = true;
+    // Pre-size the masked TX buffer in PSRAM so session.update does not grab a
+    // 16-32 KB internal block while ntfy TLS and this socket are both live.
+    if (txcap < 24576) {
+      uint8_t *nb = (uint8_t *)heap_caps_malloc(24576, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (nb) { free(txbuf); txbuf = nb; txcap = 24576; }
+    }
+    return true;
   }
   bool sendFrame(uint8_t op, const uint8_t *d, size_t n) {
     if (!open) return false;
     size_t need = n + 14;
-    if (need > txcap) { free(txbuf); txcap = need + 1024; txbuf = (uint8_t *)heap_caps_malloc(txcap, MALLOC_CAP_8BIT); if (!txbuf) { txcap = 0; return false; } }
+    if (need > txcap) {
+      free(txbuf);
+      txcap = need + 1024;
+      txbuf = (uint8_t *)heap_caps_malloc(txcap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!txbuf) txbuf = (uint8_t *)heap_caps_malloc(txcap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (!txbuf) { txcap = 0; return false; }
+    }
     size_t h = 0; txbuf[h++] = 0x80 | op;
     if (n < 126) txbuf[h++] = 0x80 | n;
     else if (n < 65536) { txbuf[h++] = 0x80 | 126; txbuf[h++] = n >> 8; txbuf[h++] = n & 0xff; }

@@ -4,6 +4,7 @@
 // mic_selected = MIC1|MIC2|MIC3 (MIC3 = ES8311 analog playback reference). 3+ mics => TDM mode (reg 0x12 = 0x02).
 #pragma once
 #include <Wire.h>
+#include <math.h>
 namespace es7210 {
 static const uint8_t ADDR = 0x40;   // 7-bit (HARDWARE_REFERENCE.md)
 static bool wr(uint8_t r, uint8_t v) { Wire.beginTransmission(ADDR); Wire.write(r); Wire.write(v); return Wire.endTransmission() == 0; }
@@ -30,6 +31,22 @@ static bool setGain(uint8_t physMask, float db) {
   for (int i = 0; i < 4; i++) if (physMask & (1 << i)) ok &= upd(0x43 + i, 0x0f, g);
   return ok;
 }
+// ADC digital volume: 0xBF = 0 dB, 0.5 dB/step, clamp -95.5..+32 dB. ALC stays off.
+static uint8_t adcVolCode(float db) {
+  int v = (int)lroundf(191.f + db * 2.f);   // 0xBF + 2 counts per dB
+  if (v < 0) v = 0;
+  if (v > 255) v = 255;
+  return (uint8_t)v;
+}
+static bool setAdcVolume(uint8_t physMask, float db) {
+  uint8_t c = adcVolCode(db); bool ok = true;
+  // 0x1E = ADC1, 0x1D = ADC2, 0x1C = ADC3, 0x1B = ADC4
+  if (physMask & MIC1) ok &= wr(0x1E, c);
+  if (physMask & MIC2) ok &= wr(0x1D, c);
+  if (physMask & MIC3) ok &= wr(0x1C, c);
+  if (physMask & MIC4) ok &= wr(0x1B, c);
+  return ok;
+}
 // sel: physical mics. Returns false on any I2C failure.
 static bool begin(uint8_t sel, float micDb, float refDb) {
   bool ok = true;
@@ -53,6 +70,9 @@ static bool begin(uint8_t sel, float micDb, float refDb) {
   ok &= wr(0x40, 0x43); ok &= wr(0x00, 0x71); ok &= wr(0x00, 0x41);
   // ---- gains (BSP uses 24 dB on MIC1|MIC2|MIC3) ----
   ok &= setGain(MIC1 | MIC2, micDb); ok &= setGain(MIC3, refDb);
+  // Hardware HPF is already on (regs 0x20-0x23). Pin ADC digital volume at 0 dB
+  // so software MIC_GAIN and the limiter own the rest of the headroom.
+  ok &= setAdcVolume(MIC1 | MIC2, 0.f); ok &= setAdcVolume(MIC3, 0.f);
   return ok;
 }
 }  // namespace es7210

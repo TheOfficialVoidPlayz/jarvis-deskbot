@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "hud_labels.h"
+#include "theme.h"
 
 namespace hud {
 
@@ -74,21 +75,9 @@ static inline uint16_t add565(uint16_t a, uint16_t b) {
   int bl = (a & 31) + (b & 31); if (bl > 31) bl = 31;
   return (uint16_t)((r << 11) | (g << 5) | bl);
 }
-// Cyan #00E5FF toward amber. bri and dim are 0..1+.
-static inline uint16_t accent(float amber, float bri) {
-  bri = clampf(bri, 0.f, 1.35f);
-  int r = (int)((0.f + 255.f * amber) * bri);
-  int g = (int)((229.f + (176.f - 229.f) * amber) * bri);
-  int b = (int)((255.f + (32.f - 255.f) * amber) * bri);
-  return rgb565(r, g, b);
-}
-static inline uint16_t eyeCol(float amber, float bri) {
-  bri = clampf(bri, 0.f, 1.35f);
-  int r = (int)((48.f + (255.f - 48.f) * amber) * bri);
-  int g = (int)((240.f + (186.f - 240.f) * amber) * bri);
-  int b = (int)((255.f + (64.f - 255.f) * amber) * bri);
-  return rgb565(r, g, b);
-}
+// Live theme palette toward amber. bri and dim are 0..1+.
+static inline uint16_t accent(float amber, float bri) { return theme::accent(amber, bri); }
+static inline uint16_t eyeCol(float amber, float bri) { return theme::eye(amber, bri); }
 
 static uint32_t rng = 0xA5A5u;
 static inline float frand() { rng = rng * 1664525u + 1013904223u; return (rng >> 8) * (1.0f / 16777216.f); }
@@ -589,7 +578,7 @@ static void paint(uint16_t *dest, int destW, int destH, int originX, int originY
   }
   float amber = cur.amber, dim = cur.dim;
   uint16_t pupil = accent(amber, 0.05f);
-  uint16_t hi = rgb565((int)(235 + 20 * amber), (int)(255 - 20 * amber), (int)(255 - 40 * amber));
+  uint16_t hi = theme::highlight(amber);
 
   // rotating arcs first, so the eyes stay the brightest layer
   for (int i = 0; i < 6; i++) {
@@ -799,6 +788,11 @@ static int collect(Rect *out, int max) {
   return n;
 }
 
+static uint32_t themeGenSeen = 0;
+static void syncTheme() {
+  if (theme::gen != themeGenSeen) { themeGenSeen = theme::gen; fullPending = true; }
+}
+
 static uint8_t resolve(const Input &in) {
   uint8_t e = in.base;
   if (e >= EX_COUNT) e = EX_IDLE;
@@ -813,6 +807,7 @@ static uint8_t resolve(const Input &in) {
 }
 
 static void tick(const Input &in) {
+  syncTheme();
   if (!ready) {
     cur = shape(EX_IDLE);
     ready = true;
@@ -896,6 +891,7 @@ static void tick(const Input &in) {
 }
 
 static bool consumeFull() { bool f = fullPending; fullPending = false; return f; }
+static void invalidate() { fullPending = true; }
 static uint8_t expr() { return shown; }
 static const char *exprName() { return EXPR_NAME[shown < EX_COUNT ? shown : 0]; }
 

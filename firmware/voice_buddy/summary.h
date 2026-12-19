@@ -7,6 +7,9 @@
 #include <time.h>
 #include "certs.h"
 #include "secrets.h"
+#include "ntfy_cfg.h"
+#include "keys.h"
+#include "mem.h"
 
 namespace summary {
 #define SUM_CAP   (32 * 1024)          // session buffer cap; oldest turns dropped beyond this
@@ -16,6 +19,8 @@ static uint32_t nTurns = 0, nGood = 0, dropped = 0, startMs = 0; static char sta
 static bool active = false;
 struct Job { char *body; size_t len; uint32_t turns; };
 static QueueHandle_t q = nullptr;
+struct CmdJob { char *body; size_t len; };
+static QueueHandle_t cmdQ = nullptr;
 
 static void esc(String &o, const String &s) {   // JSON string escape; UTF-8 (Korean) passes through as-is
   for (size_t i = 0; i < s.length(); i++) {
@@ -68,14 +73,14 @@ static void sessionEnd() {
 }
 
 static int postOnce(const char *body, size_t n) {
-  String url = SUMMARY_URL_S; if (!url.startsWith("https://")) return -10;
+  String url = keys::summaryUrl(); if (!url.startsWith("https://")) return -10;
   int hs = 8, ps = url.indexOf('/', hs); String host = url.substring(hs, ps < 0 ? url.length() : ps), path = ps < 0 ? "/" : url.substring(ps);
   int port = 443; int cp = host.indexOf(':'); if (cp > 0) { port = host.substring(cp + 1).toInt(); host = host.substring(0, cp); }
   NetworkClientSecure c; c.setCACert(WEBHOOK_ROOT_CA); c.setHandshakeTimeout(20); c.setTimeout(20);
   if (!c.connect(host.c_str(), port)) { char eb[80] = ""; int e = c.lastError(eb, sizeof(eb)); Serial.printf("summary: TLS connect failed (%d: %s)\n", e, eb); return -1; }
   String h; h.reserve(256);
   h += "POST "; h += path; h += " HTTP/1.1\r\nHost: "; h += host; h += "\r\nContent-Type: application/json; charset=utf-8\r\nAuthorization: Bearer ";
-  h += SUMMARY_KEY_S; h += "\r\nConnection: close\r\nContent-Length: "; h += String((unsigned)n); h += "\r\n\r\n";
+  h += keys::summaryKey(); h += "\r\nConnection: close\r\nContent-Length: "; h += String((unsigned)n); h += "\r\n\r\n";
   c.write((const uint8_t *)h.c_str(), h.length());
   for (size_t i = 0; i < h.length(); i++) h[i] = 0;                       // wipe the copy holding the key
   url = ""; path = "";
@@ -106,5 +111,50 @@ static void task(void *) {
     free(j.body);
   }
 }
-static void begin() { q = xQueueCreate(4, sizeof(Job)); xTaskCreatePinnedToCore(task, "summary", 8192, nullptr, 1, nullptr, 1); }
+static bool commandConfigured() {
+  return keys::summaryConfigured();
+}
+
+// Queue a live ask_jarvis command. Never blocks the voice task on TLS.
+static bool dispatchCommand(const String &request) {
+  if (!commandConfigured() || !cmdQ) return false;
+  String body; body.reserve(request.length() + 96);
+  body += "{\"type\":\"command\",\"device\":\"deskbot\",\"request\":\"";
+  esc(body, request);
+  body += "\",\"reply_topic\":\"";
+  esc(body, String(NTFY_TOPIC));
+  body += "\"}";
+  char *b = (char *)heap_caps_malloc(body.length() + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!b) b = (char *)malloc(body.length() + 1);
+  if (!b) { Serial.println("ask_jarvis: no memory"); return false; }
+  memcpy(b, body.c_str(), body.length() + 1);
+  CmdJob j = { b, body.length() };
+  if (xQueueSend(cmdQ, &j, 0) != pdTRUE) { free(b); Serial.println("ask_jarvis: queue full, dropped"); return false; }
+  Serial.printf("ask_jarvis: queued command, %u bytes\n", (unsigned)j.len);
+  return true;
+}
+
+static void cmdTask(void *) {
+  CmdJob j;
+  for (;;) {
+    if (xQueueReceive(cmdQ, &j, portMAX_DELAY) != pdTRUE) continue;
+    int st = -3;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+      if (WiFi.status() != WL_CONNECTED) delay(3000);
+      st = postOnce(j.body, j.len);
+      Serial.printf("ask_jarvis: webhook POST %u bytes -> HTTP %d (attempt %d)\n", (unsigned)j.len, st, attempt);
+      if (st >= 200 && st < 300) break;
+      if (attempt == 1) delay(2000);
+    }
+    if (!(st >= 200 && st < 300)) Serial.printf("ask_jarvis: dropped after retry (last HTTP %d)\n", st);
+    free(j.body);
+  }
+}
+
+static void begin() {
+  q = xQueueCreate(4, sizeof(Job));
+  cmdQ = xQueueCreate(4, sizeof(CmdJob));
+  startTaskPsram(task, "summary", 8192, 1, 1);
+  startTaskPsram(cmdTask, "askjarvis", 8192, 1, 1);
+}
 }  // namespace summary

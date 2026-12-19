@@ -7,6 +7,8 @@
 // Conservative limits for unconfirmed servos (likely MG90S): 1500 us center, 1200..1800 us (about +/-30 deg), never endpoints.
 // Nothing is driven at boot; the chip is configured on the first command; outputs are released (full OFF) after each move.
 #include <Wire.h>
+#include "esp_heap_caps.h"
+#include "freertos/idf_additions.h"
 
 namespace servo {
 #define SERVO_SDA 18
@@ -131,7 +133,8 @@ static void begin() {
   scan();
   if (!addr) return;   // no queue, no task, no further I2C
   q = xQueueCreate(4, sizeof(Cmd));
-  xTaskCreatePinnedToCore(task, "servo", 3072, nullptr, 1, nullptr, 1);   // core 1, prio 1: never on the audio path
+  if (xTaskCreatePinnedToCoreWithCaps(task, "servo", 3072, nullptr, 1, nullptr, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+    xTaskCreatePinnedToCore(task, "servo", 3072, nullptr, 1, nullptr, 1);   // core 1, prio 1: never on the audio path
 #else
   Serial.println("servo: ENABLE_SERVOS is 0 - motion left off");
 #endif
