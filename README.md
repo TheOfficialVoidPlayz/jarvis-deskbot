@@ -24,6 +24,8 @@ On boot the serial log says `servo: SDA18/SCL16 idle - no PCA9685 wired, face an
 
 When the PCA9685 and the two MG90S arrive, wire the driver to SDA 18 / SCL 16 and the servos to channels 0 and 1, then reboot the same firmware. It probes that bus once, and only then adds `move_servo` and the servo paragraph to the voice session. Set `ENABLE_SERVOS` to `0` at the top of `firmware/voice_buddy/voice_buddy.ino` if you want that probe skipped entirely. The default is `1` (detect).
 
+`REQUIRE_WAKE_WORD` in that same file defaults to `1`. Jarvis stays silent unless the utterance contains his name. Matching is case-insensitive and accepts common mishearings (`Jarvis`, `Jarvus`, `Jarvas`, `Jervis`, and a few close spellings such as `Jarvice`). Anything else produces no reply audio and no transcript turn; the face returns to idle, and the serial log prints `wake: ignored (no wake word)`. Serial `t`, `w`, and `m`, and a servo tool follow-up, still speak. Set `REQUIRE_WAKE_WORD` to `0` to answer every utterance.
+
 ## Face
 
 The round display is a J.A.R.V.I.S. HUD: a black field (so the AMOLED pixels stay off), cyan `#00E5FF` rings and tick marks, and two glowing eyes that carry the expression. The renderer is `firmware/voice_buddy/hud.h`. It keeps the static bezel as a luminance plate in PSRAM and each frame only repaints the eyes, mouth, and the arc segments that moved, so the audio tasks keep the CPU. There is no LVGL in this sketch; the panel is driven by Arduino_GFX with partial updates. Entering sleepy or error repaints the whole disc once, because the bezel itself dims or turns amber.
@@ -61,6 +63,14 @@ expr auto
 ```
 
 `expr demo` cycles all nine. `expr auto` gives the face back to the state machine. `expr ?` prints the list. The single-key debug commands (`s0`, `s1`, `m`, `t`, `w`, `d`) are still there. `m` injects a motor test only when a PCA9685 was found; otherwise the serial log says the test was skipped.
+
+## Touch
+
+The glass is a CST9217 on the board I2C bus (SDA 15, SCL 14, address `0x5A`, reset GPIO 40, interrupt GPIO 11), read by SensorLib's `TouchDrvCST92xx` in `firmware/voice_buddy/touch.h`. If the controller does not answer, setup logs `touch: CST9217 not found` and continues with the face and the voice.
+
+- **Drag or hold:** the eyes follow the finger and ignore the IMU gaze until you lift it.
+- **Short tap:** a brief happy face. A tap reconnects the voice session when the socket is closed, and stops playback when Jarvis is talking.
+- **Long-press (about one second):** mute or unmute the microphone. While muted, uplink audio stops, the listening dot goes out, and the face stays unimpressed until the next long-press.
 
 **ntfy** (the work-status feed, `ENABLE_NTFY` in `voice_buddy.ino`). A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts either a work state or an expression:
 

@@ -61,6 +61,7 @@ static volatile float micLevel = 0;         // 0..1 mic envelope for the listeni
 static float micEnv = 0;
 static volatile uint32_t lastLoudPlayMs = 0;
 static volatile bool uplinkEnabled = false; // net task: session ready
+static volatile bool micMuted = false;       // long-press privacy: do not enqueue mic audio
 static volatile bool wakeReq = false;       // local energy wake while disconnected
 static volatile bool drainAll = false;      // response.done received: play the tail even if < prebuffer
 // stats (reset by status printer)
@@ -221,7 +222,7 @@ static void task(void *) {
     // local wake (used while the websocket is closed to save cost): ~150 ms of speech-level energy
     // adaptive noise floor (slow up, fast down); wake = ~150 ms above max(WAKE_MIN, 6x floor), one gap chunk tolerated
     if (!playing) floorRms = orr < floorRms ? floorRms + (orr - floorRms) * 0.2f : floorRms + (orr - floorRms) * 0.005f;
-    if (!uplinkEnabled && !playing) {
+    if (!uplinkEnabled && !playing && !micMuted) {
       float thr = fmaxf(WAKE_MIN_RMS, WAKE_FLOOR_X * floorRms);
       if (orr > thr) { loud++; gap = 0; } else if (loud && ++gap > 2) { loud = 0; gap = 0; }
       if (loud * chunk >= AUD_RATE * WAKE_SUSTAIN_MS / 1000) { wakeReq = true; wakes = wakes + 1; loud = 0; gap = 0; }
@@ -232,7 +233,8 @@ static void task(void *) {
       if ((int32_t)(now - gateUntil) >= 0) { for (int i = 0; i < chunk; i++) out[i] = (int16_t)(out[i] * GATE_ATTEN); }
       else stGate = stGate + 1;
     }
-    if (up.space() >= (size_t)chunk * 2) up.write((uint8_t *)out, chunk * 2); else stUpDrop = stUpDrop + 1;
+    if (micMuted) { /* voice task discards anything already queued; do not write speech */ }
+    else if (up.space() >= (size_t)chunk * 2) up.write((uint8_t *)out, chunk * 2); else stUpDrop = stUpDrop + 1;
   }
 }
 }  // namespace audio
