@@ -31,7 +31,8 @@
 #define XAI_MODEL         "grok-voice-latest"
 #define XAI_VOICE         "leo"   // authoritative British male; eve is upbeat British, the other built-ins are not labelled British
 #define XAI_SPEED         "0.9"   // audio.output.speed is 0.7..1.5 (1.0 normal); a touch slower for a measured pace
-#define IDLE_CLOSE_MS     15000   // close the socket after 15 s idle (no user speech, no reply playing) -- cost control
+#define IDLE_CLOSE_MS     40000   // close the socket after 40 s idle (no user speech, no reply playing) -- cost control
+#define WAKE_WINDOW_MS    40000   // after Jarvis / tap / shake, follow-ups need no wake word for 40 s
 #define PREROLL_BYTES     (16000 * 2 * 3 / 2)   // keep 1.5 s of mic audio while closed, sent after (re)connect
 #define UPLINK_BYTES      2048    // 64 ms per binary frame
 
@@ -529,6 +530,23 @@ static bool sendingMic() {   // privacy dot: socket open, session ready, uplink 
 static volatile bool touchTapReq = false;
 static int expectResponse = 0;                 // response.create we sent (tests, tools, accepted wake turns)
 static bool wakeHit = false, rejectUtterance = false, unconfirmed = false, suppressLog = false, acceptedNew = false;
+static uint32_t wakeWindowUntil = 0;
+static bool wakeWindowLogged = false;
+static bool wakeWindowOpen() {
+  return wakeWindowUntil && (int32_t)(millis() - wakeWindowUntil) < 0;
+}
+static bool wakeArmed() { return wakeRequired() && !wakeWindowOpen(); }
+static void refreshWakeWindow(const char *why, bool log = true) {
+  if (!wakeRequired()) return;
+  wakeWindowUntil = millis() + WAKE_WINDOW_MS;
+  wakeWindowLogged = false;
+  if (log) Serial.printf("wake: follow-up window %u s (%s)\n", (unsigned)(WAKE_WINDOW_MS / 1000), why ? why : "refresh");
+}
+static void closeWakeWindow() {
+  if (wakeWindowUntil) Serial.println("wake: follow-up window closed");
+  wakeWindowUntil = 0;
+  wakeWindowLogged = false;
+}
 static uint32_t needResponseAt = 0;
 static char wakeItem[48] = "";
 static String inflightUser;                    // user text belonging to the response we will log
@@ -585,11 +603,14 @@ static void noteTranscript(const char *js, bool final) {
   String id; if (jstr(js, "item_id", id) && id.length()) strlcpy(wakeItem, id.c_str(), sizeof(wakeItem));
   String x; if (!jstr(js, "transcript", x)) x = "";
   if (!wakeRequired()) { if (x.length() && x != userText) userText = x; return; }
-  if (wakeword::has(x.c_str())) {
+  bool named = wakeword::has(x.c_str());
+  bool follow = wakeWindowOpen();
+  if (named || follow) {
     if (!wakeHit) bargeForWake();
     wakeHit = true; rejectUtterance = false;
     if (!final) return;
     userText = x;
+    refreshWakeWindow(named ? "jarvis" : "follow-up");
     if (acceptedNew) { inflightUser = x; needResponse = false; dropAudio = false; flushHeld(); }
     else { needResponse = true; needResponseAt = millis() + 250; }
     return;
@@ -602,7 +623,7 @@ static void handleEvent(const char *js) {
   String type; if (!topType(js, type)) return;
   const char *t = type.c_str();
   if (!strcmp(t, "conversation.item.input_audio_transcription.updated")) {
-    if (wakeRequired()) noteTranscript(js, false);   // partials can open the gate before speech ends; not logged
+    if (wakeArmed() || wakeWindowOpen()) noteTranscript(js, false);   // partials can open the gate before speech ends; not logged
     return;
   }
   if (!strcmp(t, "ping") || strstr(t, ".delta") || strstr(t, ".added") || !strcmp(t, "response.content_part.done") ||
@@ -617,9 +638,11 @@ static void handleEvent(const char *js) {
       strlcpy(convId, id.c_str(), sizeof(convId)); }
   } else if (!strcmp(t, "input_audio_buffer.speech_started")) {
     lastActivity = millis(); hadSpeech = true;
-    if (!wakeRequired()) {
+    if (!wakeArmed()) {
       if (audio::playing || audio::play.used()) { audio::flushPlay = true; Serial.println("barge-in: playback flushed"); }
-      dropAudio = true; userText = ""; setState(VS_LISTENING);
+      dropAudio = true; userText = "";
+      if (wakeWindowOpen()) wakeHit = true;
+      setState(VS_LISTENING);
     } else {
       // Ambient speech must not cut Jarvis off. Barge-in waits until the name is in the transcript.
       wakeHit = false; rejectUtterance = false; acceptedNew = false; needResponse = false; wakeItem[0] = 0;
@@ -627,14 +650,14 @@ static void handleEvent(const char *js) {
     }
   } else if (!strcmp(t, "input_audio_buffer.speech_stopped")) {
     lastActivity = millis(); tStop = millis();
-    if (wakeRequired() && rejectUtterance) settleAfterIgnore();
+    if (wakeArmed() && rejectUtterance) settleAfterIgnore();
     else setState(VS_THINKING);
   } else if (!strcmp(t, "conversation.item.input_audio_transcription.completed")) {
     noteTranscript(js, true);
   } else if (!strcmp(t, "response.created")) {
     needResponse = false;
     bool injected = expectResponse > 0; if (injected) expectResponse--;
-    bool accept = !wakeRequired() || wakeHit || injected;
+    bool accept = !wakeArmed() || wakeHit || injected;
     responseActive = true; lastRx = millis();
     if (!accept) {
       // Server spoke on its own. Hold the speaker until the transcript confirms the wake word.
@@ -645,26 +668,28 @@ static void handleEvent(const char *js) {
     }
     unconfirmed = false; rejectUtterance = false; acceptedNew = true;
     if (wakeRequired()) inflightUser = userText;
+    refreshWakeWindow("reply", false);
     dropAudio = false; audio::drainAll = false; jarvisText = ""; firstAudio = true;
     audio::respStart = true; rsDownGapMax = 0; lastDownMs = 0;
     if (state != VS_TALKING) setState(VS_THINKING);
   } else if (!strcmp(t, "response.output_audio_transcript.done")) {
-    if (!(wakeRequired() && unconfirmed)) jstr(js, "transcript", jarvisText);
+    if (!(wakeArmed() && unconfirmed)) jstr(js, "transcript", jarvisText);
   } else if (!strcmp(t, "response.function_call_arguments.done")) {
     String n, id, a; jstr(js, "name", n); jstr(js, "call_id", id); jstr(js, "arguments", a);
-    if (wakeRequired() && unconfirmed) {
+    if (wakeArmed() && unconfirmed) {
       if (heldN < 4) { heldName[heldN] = n; heldId[heldN] = id; heldArgs[heldN] = a; heldN++; }
       else Serial.printf("function_call: dropped (no wake word yet) %s\n", n.c_str());
     } else onFunctionCall(n, id, a);
   } else if (!strcmp(t, "response.done")) {
     responseActive = false; audio::drainAll = true; lastActivity = millis();
-    bool dropTurn = suppressLog || (wakeRequired() && unconfirmed);
+    bool dropTurn = suppressLog || (wakeArmed() && unconfirmed);
     suppressLog = false; unconfirmed = false;
     if (dropTurn) {
       pendingFnOut = ""; pendingFnCount = 0; needResponse = false; clearHeld();
       if (state == VS_THINKING || state == VS_LISTENING) settleAfterIgnore();
     } else {
-      onTurnComplete(wakeRequired() ? inflightUser : userText, jarvisText);
+      onTurnComplete((wakeRequired() && inflightUser.length()) ? inflightUser : userText, jarvisText);
+      refreshWakeWindow("reply finished");
       acceptedNew = false;
       if (goveeHold) goveeFlush = true;       // wait for the Govee task, then send the tool output
       else if (pendingFnCount) flushFnOut();
@@ -751,6 +776,7 @@ static void wsDown(const char *why) {
   if (wsOpen) connMsTotal += millis() - wsOpenedAt;
   ws.close(); wsOpen = false; sessionReady = false; audio::uplinkEnabled = false; responseActive = false;
   needResponse = false; unconfirmed = false; expectResponse = 0;
+  closeWakeWindow();
   errMsg[0] = 0;   // in-session API errors are logged, not left on screen after a normal close
 }
 
@@ -785,6 +811,7 @@ static void task(void *) {
     if (audio::micMuted) { size_t u = audio::up.used(); if (u) audio::up.skip(u & ~1u); }
     if (touchTapReq) {
       touchTapReq = false; lastActivity = millis();
+      refreshWakeWindow("tap");
       if (!wsOpen || !sessionReady) { audio::wakeReq = true; Serial.println("touch: tap, waking session"); }
       else if (audio::playing || audio::play.used() || responseActive || state == VS_TALKING) {
         audio::flushPlay = true; dropAudio = true;
@@ -792,11 +819,16 @@ static void task(void *) {
         Serial.println("touch: tap, playback flushed");
       } else Serial.println("touch: tap");
     }
+    if (shakeWakeReq) {
+      shakeWakeReq = false; lastActivity = millis();
+      refreshWakeWindow("shake");
+      if (!wsOpen && !want) Serial.println("wake: shake -> connecting");
+      if (!wsOpen) want = true;
+    }
     if (!wsOpen) {
       if (!sessionReady) { size_t u = audio::up.used(); if (u > PREROLL_BYTES) audio::up.skip((u - PREROLL_BYTES) & ~1u); }
       if (testReq && !want) { want = true; Serial.println("test: connecting for long reply"); }
       if (audio::wakeReq) { audio::wakeReq = false; if (!want) Serial.println("wake: local voice energy -> connecting"); want = true; }
-      if (shakeWakeReq) { shakeWakeReq = false; if (!want) Serial.println("wake: shake -> connecting"); want = true; lastActivity = millis(); }
       if (sayq::waiting()) { lastActivity = millis(); if (!want) Serial.println("say: reconnecting to speak main Jarvis reply"); want = true; }
       if (timerSayWait) { lastActivity = millis(); if (!want) Serial.println("timer: reconnecting to announce"); want = true; }
       if (want && millis() >= nextTry) {
@@ -890,11 +922,16 @@ static void task(void *) {
       }
     }
     if (state == VS_DONE && now - stateMs > 900) setState(VS_IDLE);
-    uint32_t thinkLimit = (!wakeRequired() || wakeHit || needResponse) ? 8000 : 1500;
+    uint32_t thinkLimit = (!wakeArmed() || wakeHit || needResponse) ? 8000 : 1500;
     if (state == VS_THINKING && !responseActive && now - stateMs > thinkLimit) setState(VS_IDLE);    // VAD blip, or no wake word and no transcript
-    if (state == VS_LISTENING && now - stateMs > 30000) setState(VS_IDLE);
+    if (state == VS_LISTENING && now - stateMs > WAKE_WINDOW_MS) setState(VS_IDLE);
     if (responseActive && now - lastRx > 15000) { Serial.println("watchdog: reply stalled 15 s, resetting"); responseActive = false; audio::drainAll = true; }
-    if (audio::playing) lastActivity = now;
+    if (audio::playing) { lastActivity = now; refreshWakeWindow("speaking", false); }
+    if (wakeWindowUntil && !wakeWindowOpen() && !wakeWindowLogged) {
+      wakeWindowLogged = true;
+      Serial.println("wake: follow-up window closed");
+      wakeWindowUntil = 0;
+    }
     if (sayq::waiting()) lastActivity = now;
     if (timerSayWait && sessionReady && !responseActive && expectResponse == 0 && !needResponse &&
         state != VS_LISTENING && !audio::playing && audio::play.used() == 0) {
@@ -914,7 +951,7 @@ static void task(void *) {
     if (timerSayWait) lastActivity = now;
     if (wsOpen && sessionReady && state == VS_IDLE && !responseActive && !audio::playing && now - lastActivity > IDLE_CLOSE_MS) {
       Serial.printf("idle: closing after %lu ms idle (session %lu ms)\n", now - lastActivity, now - wsOpenedAt);
-      wsDown(hadSpeech ? "idle 15 s, saving cost; local voice wakes it" : "no speech 15 s after connect"); want = false;
+      wsDown(hadSpeech ? "idle 40 s, saving cost; local voice wakes it" : "no speech 40 s after connect"); want = false;
     }
     delay(2);
   }
