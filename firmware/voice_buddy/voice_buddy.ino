@@ -4,17 +4,22 @@
 #ifndef ENABLE_SERVOS
 #define ENABLE_SERVOS 1
 #endif
+// 1 (default): Jarvis answers only when that utterance contains his name. 0: every server-VAD turn.
+#ifndef REQUIRE_WAKE_WORD
+#define REQUIRE_WAKE_WORD 1
+#endif
 // Face loop + tilt (convex-lens) + dizzy-on-shake from face_loop, plus a Grok Voice realtime session ("Jarvis")
 // using the on-board ES7210 mics and ES8311 speaker. Face shows conversation states.
 // Modified for the Jarvis Deskbot fork: the spoken assistant identity is Jarvis.
 #include <Arduino.h>
+#include <time.h>
 #include "Arduino_GFX_Library.h"
 #include "face.h"
 #include "hud.h"
 #include <Wire.h>
 #include "SensorQMI8658.hpp"
 #ifndef ENABLE_NTFY
-#define ENABLE_NTFY 0   // optional ntfy.sh work-status feed: set 1 and set NTFY_TOPIC_S in secrets.h (see README)
+#define ENABLE_NTFY 0   // optional force-on for the ntfy.sh feed. A non-empty NTFY_TOPIC_S also starts it (see README)
 #endif
 #ifndef TLS_PSRAM
 #define TLS_PSRAM 1     // route mbedTLS allocations >= 4 KB (record buffers) to PSRAM; core is built INTERNAL_MEM_ALLOC
@@ -22,8 +27,14 @@
 #include "mbedtls/platform.h"
 #include "esp_heap_caps.h"
 #include "voice.h"
+#include "touch.h"         // CST9217 on the shared I2C bus; no-op if the controller is absent
 #include "ntfy.h"          // work state + direct ntfy.sh client
 #include "narrowfont.h"    // Roboto Condensed 18 px, 4-bit alpha, proportional (gen_font.py)
+#include "theme.h"
+#include "timer.h"
+#include "idle.h"
+#include "gestures.h"
+#include "modes.h"
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);   // render + overlays + long status printf exceeded the default 8 KB
 
 // ---- IMU -> screen axis mapping (unchanged from face_loop) ----
@@ -92,6 +103,11 @@ static void imuTask(void *) {
     if (aOk) { sh.acc[0] = ax; sh.acc[1] = ay; sh.acc[2] = az; }
     sh.base[0] = tilt.bx; sh.base[1] = tilt.by; sh.base[2] = tilt.bz; sh.imuUs = t1 - t0; if (dz) sh.dizzy = true;
     portEXIT_CRITICAL(&mux);
+    static uint32_t lastTouch = 0;
+    uint32_t ms = millis();
+    if (aOk) gestures::feed(ax, ay, az, tilt.gyro, ms);
+    if (ms - lastTouch >= 20) { lastTouch = ms; touch::poll(); }   // same task as the IMU, so Wire stays single-owner
+    audio::applyVolumeIfNeeded();   // ES8311 volume shares this I2C owner
   }
 }
 
@@ -117,6 +133,7 @@ void setup() {
   if (!gfx->begin(QSPI_HZ)) Serial.println("gfx->begin() failed!");
   gfx->fillScreen(RGB565_BLACK);
   gfx->setBrightness(255);
+  idle::begin(millis());
   buf = (uint16_t *)ps_malloc(LCD_WIDTH * LCD_HEIGHT * 2);
   if (!buf) buf = (uint16_t *)malloc(LCD_WIDTH * LCD_HEIGHT * 2);
   if (!buf) { Serial.println("framebuffer alloc failed"); while (1) delay(1000); }
@@ -141,8 +158,10 @@ void setup() {
     qmi.enableGyroscope();
     imuOk = true; Serial.println("QMI8658 ok");
     sh.drift = 1.f;
-    xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 3, nullptr, 0);
   }
+  touch::begin();   // after the IMU probe, before the IMU task starts sharing Wire
+  if (imuOk) xTaskCreatePinnedToCore(imuTask, "imu", 6144, nullptr, 3, nullptr, 0);
+  wifi_mgr::begin();  // NVS extra SSIDs + secrets.h networks; radio join happens on the voice task
   servo::begin();     // optional: one short probe of SDA18/SCL16. No task and no servo tool unless a PCA9685 answers
   if (aok) xTaskCreatePinnedToCore(audio::task, "audio", 8192, nullptr, 6, nullptr, 0);
   else { strlcpy(voice::errMsg, "audio init", sizeof(voice::errMsg)); voice::setState(VS_ERROR); }
@@ -150,11 +169,13 @@ void setup() {
   // and with lwIP's fixed 5.7 KB TCP window any late read stalls the sender -> downlink fell to ~8 kB/s < 32 kB/s real time).
   // The task blocks (delay/socket waits) whenever idle, so the face still gets the rest of core 1.
   xTaskCreatePinnedToCore(voice::task, "voice", 12288, nullptr, 3, nullptr, 1);
-  summary::begin();   // session transcript webhook: core 1, prio 1 (never on the audio path)
+  summary::begin();   // session transcript webhook + live ask_jarvis commands: core 1, prio 1 (never on the audio path)
   // work-status feed: core 1, prio 1 (= loop). NOT core 0: its TLS handshake (RSA chain verify, seconds of CPU) at prio 1 on core 0
   // starved IDLE0 next to the audio task and tripped the task watchdog (only IDLE0 is watched). Audio (core 0, prio 6) is untouched.
+  // Starts when NTFY_TOPIC_S / ntfy_topic.h is set. ENABLE_NTFY remains as a documented flag; an empty topic still stays off.
+  if (work::topicReady()) xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
 #if ENABLE_NTFY
-  xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
+  else Serial.println("work: ENABLE_NTFY is 1 but the ntfy topic is empty");
 #endif
   Serial.printf("voice_buddy started, heap %u psram %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 }
@@ -163,6 +184,8 @@ void setup() {
 static uint8_t baseExpr(uint32_t t, hud::Input &in) {
   in.hintW = 0; in.hintX = 0; in.hintY = 0;
   VState s = voice::state;
+  if (audio::micMuted && s != VS_ERROR) return hud::EX_UNIMPRESSED;
+  if (idle::nightOn() && (s == VS_IDLE || s == VS_DONE || s == VS_BOOT)) return hud::EX_SLEEPY;
   uint8_t e = hud::EX_IDLE;
   bool busy = false;
   switch (s) {
@@ -265,14 +288,88 @@ static void pushRegion(int x, int y, int w, int h, bool dotOn) {
   hud::paint(buf, w, h, x, y);
   if (dotOn) dotFill(buf, w, h, x, y);
   bandFill(buf, w, h, x, y);
+  modes::overlayWindow(buf, w, h, x, y, millis());
   gfx->draw16bitRGBBitmap(x, y, buf, w, h);
   accArea += (uint32_t)w * (uint32_t)h;
 }
 
+static void fillModeSnap(modes::Snap &in, uint32_t t, const touch::Snap &tp) {
+  memset(&in, 0, sizeof(in));
+  in.now = t;
+  time_t wall = time(nullptr);
+  struct tm tmv;
+  if (wall > 1700000000 && localtime_r(&wall, &tmv)) {
+    in.timeOk = true;
+    in.hour = tmv.tm_hour; in.minute = tmv.tm_min; in.sec = tmv.tm_sec;
+    in.mday = tmv.tm_mday; in.mon = tmv.tm_mon + 1; in.year = tmv.tm_year + 1900; in.wday = tmv.tm_wday;
+  }
+  in.uptimeSec = t / 1000;
+  in.wifi = wifi_mgr::online();
+  in.rssi = in.wifi ? WiFi.RSSI() : 0;
+  in.radioOff = wifi_mgr::radioIsOff();
+  in.setupAp = wifi_mgr::portalActive();
+  in.offline = in.radioOff || wifi_mgr::inAutoOffline() || (!in.wifi && wifi_mgr::bootFinished());
+  if (!in.timeOk) {
+    in.hour = (int)((in.uptimeSec / 3600) % 24);
+    in.minute = (int)((in.uptimeSec / 60) % 60);
+    in.sec = (int)(in.uptimeSec % 60);
+  }
+  in.wakeWord = REQUIRE_WAKE_WORD != 0;
+  in.ntfy = work::streamUp;
+  in.session = voice::wsOpen && voice::sessionReady;
+  in.muted = audio::micMuted;
+  in.night = idle::nightOn();
+  in.mic = audio::micLevel;
+  in.play = audio::level;
+  for (int i = 0; i < 4; i++) in.band[i] = audio::band[i];
+  (void)tp;
+}
+
+static void applyPanel(uint32_t t) {
+  uint8_t hw = 255;
+  if (idle::hwByte(t, timer::running(), hw) || voice::panelDirty) {
+    voice::panelDirty = false;
+    gfx->setBrightness(hw);
+  }
+}
+
 void loop() {
   uint32_t t = millis();
+  if (!imuOk) { touch::poll(); audio::applyVolumeIfNeeded(); }   // IMU task owns Wire while it is running
   Shared s;
   portENTER_CRITICAL(&mux); s = sh; sh.dizzy = false; portEXIT_CRITICAL(&mux);
+  timer::tick(t);
+  if (timer::takeChime()) audio::requestChime();
+  if (timer::takeAnnounce()) {
+    const char *lab = timer::caption();
+    if (lab && lab[0] && strcmp(lab, "TIMER") && strcmp(lab, "POMODORO"))
+      snprintf(voice::timerSay, sizeof(voice::timerSay), "Sir, the %s timer is complete.", lab);
+    else strlcpy(voice::timerSay, "Sir, the timer is complete.", sizeof(voice::timerSay));
+    voice::timerSayWait = true;
+    idle::poke(t);
+    modes::invalidate();
+  }
+  bool down = gestures::isFaceDown();
+  static bool wasDown = false;
+  if (down != wasDown) {
+    wasDown = down;
+    idle::setFaceDown(down);
+    voice::panelDirty = true;
+    Serial.printf("imu: face-%s, privacy %s\n", down ? "down" : "up", down ? "mute" : "restore");
+  }
+  static bool userMute = false;
+  audio::micMuted = userMute || down;
+  if (gestures::takeShake()) {
+    hud::poke(hud::EX_SURPRISED, 800, t);
+    idle::poke(t); voice::panelDirty = true;
+    voice::shakeWakeReq = true;
+    Serial.println("imu: shake wake");
+  }
+  if (voice::state == VS_LISTENING || voice::state == VS_TALKING || audio::playing) idle::poke(t);
+  static uint32_t lastNtfy = 0;
+  work::Snap early = work::snapshot();
+  if (early.seq != lastNtfy) { lastNtfy = early.seq; idle::poke(t); voice::panelDirty = true; }
+  if (sayq::waiting()) { idle::poke(t); voice::panelDirty = true; }
   // work-status band: rebuild when the message, state or scroll position changes; clear 10 s after "done"
   work::Snap ws = work::snapshot();
   if (ws.st == work::W_DONE && t - ws.at > 10000) { work::clearIfSeq(ws.seq); ws.st = work::W_NONE; ws.text[0] = 0; }
@@ -298,29 +395,117 @@ void loop() {
   in.mic = audio::micLevel;
   if (imuOk) { in.tiltX = s.ox; in.tiltY = s.oy; in.roll = s.rot; }
   if (s.dizzy) hud::poke(hud::EX_SURPRISED, 800, t);   // a shake still startles him
+  if (sayq::takePulse()) hud::poke(hud::EX_HAPPY, 900, t);   // brief HUD pulse when a spoken ntfy reply arrives
   in.base = baseExpr(t, in);
+  touch::Snap tp = touch::snapshot();
+  if (tp.down) {                       // finger wins over the IMU gaze until it lifts
+    in.tiltX = 0; in.tiltY = 0; in.hintW = 1.f; in.hintX = tp.gx; in.hintY = tp.gy;
+  }
+  if (tp.down) idle::poke(t);
+  int sw = touch::takeSwipe();
+  if (sw) {
+    modes::cycle(sw < 0 ? 1 : -1, t);   // swipe left -> next mode
+    idle::poke(t); voice::panelDirty = true;
+    Serial.printf("touch: swipe %s -> %s\n", sw < 0 ? "left" : "right", modes::key());
+  }
+  if (touch::takeDouble()) {
+    idle::poke(t);
+    if (wifi_mgr::portalActive()) {
+      wifi_mgr::requestPortalCancel(); modes::invalidate();
+      Serial.println("touch: double-tap cancels setup AP");
+    } else if (modes::face()) {
+      theme::cycle(); hud::invalidate(); modes::showTitle(t);
+      Serial.printf("touch: double-tap theme %s\n", theme::name());
+    } else if (modes::id() == modes::TIMER) {
+      timer::reset(); modes::invalidate();
+      Serial.println("touch: double-tap timer reset");
+    } else if (modes::id() == modes::CLOCK) {
+      wifi_mgr::toggleManualOffline(); modes::invalidate();
+      Serial.println("touch: double-tap clock, toggle manual offline");
+    }
+  }
+  if (touch::takeTap()) {
+    idle::poke(t);
+    if (wifi_mgr::portalActive()) {
+      wifi_mgr::requestPortalCancel(); modes::invalidate();
+      Serial.println("touch: tap cancels setup AP");
+    } else if (modes::id() == modes::TIMER) {
+      timer::toggle(t); modes::invalidate();
+      Serial.println("touch: tap timer toggle");
+    } else {
+      voice::touchTapReq = true; hud::poke(hud::EX_HAPPY, 700, t);
+    }
+  }
+  if (touch::takeClockLong()) {
+    idle::poke(t);
+    if (modes::id() == modes::CLOCK && !wifi_mgr::portalActive()) {
+      wifi_mgr::requestPortal();
+      modes::invalidate();
+      Serial.println("touch: clock long-press, starting Jarvis-Setup AP");
+    }
+  }
+  if (touch::takeLong()) {
+    if (modes::id() == modes::CLOCK || wifi_mgr::portalActive()) {
+      // Clock uses the 1.5 s hold for Wi-Fi setup; do not mute on the 1 s mark.
+    } else {
+      userMute = !userMute;
+      audio::micMuted = userMute || down;
+      idle::poke(t);
+      Serial.printf("touch: long-press, mic %s\n", audio::micMuted ? "muted" : "live");
+      if (!audio::micMuted) hud::poke(hud::EX_HAPPY, 600, t);
+    }
+  }
+  {
+    uint8_t ev = wifi_mgr::takeEvent();
+    if (ev == wifi_mgr::EV_OFFLINE) { modes::showToast("OFFLINE", t); voice::panelDirty = true; }
+    else if (ev == wifi_mgr::EV_ONLINE) { modes::showToast("ONLINE", t); voice::panelDirty = true; }
+    else if (ev == wifi_mgr::EV_RADIO_OFF) { modes::showToast("RADIO OFF", t); voice::panelDirty = true; }
+    else if (ev == wifi_mgr::EV_SETUP) { modes::showToast("SETUP AP", t); modes::setId(modes::CLOCK, t); voice::panelDirty = true; }
+  }
+  applyPanel(t);
   uint32_t tr0 = micros();
   hud::tick(in);
-  bool full = hud::consumeFull();
-  hud::Rect rects[16];
-  int nrect = hud::collect(rects, 16);
+  modes::Snap ms;
+  fillModeSnap(ms, t, tp);
   uint32_t tp0 = micros();
-  if (full) {
-    for (int y = 0; y < LCD_HEIGHT; y += 120) {
-      int bh = min(120, LCD_HEIGHT - y); bh &= ~1;
-      pushRegion(0, y, LCD_WIDTH, bh, wantDot);
+  if (!modes::face()) {
+    static uint32_t lastModePaint = 0;
+    bool need = modes::consumeFull() || modes::dirty(ms) || modes::titleVisible(t);
+    if (need && (modes::id() != modes::VIS || t - lastModePaint >= 28)) {
+      modes::paint(buf, ms);
+      lastModePaint = t;
+      for (int y = 0; y < LCD_HEIGHT; y += 120) {
+        int bh = min(120, LCD_HEIGHT - y); bh &= ~1;
+        gfx->draw16bitRGBBitmap(0, y, buf + y * LCD_WIDTH, LCD_WIDTH, bh);
+        accArea += (uint32_t)LCD_WIDTH * (uint32_t)bh;
+      }
     }
   } else {
-    for (int i = 0; i < nrect; i++) pushRegion(rects[i].x, rects[i].y, rects[i].w, rects[i].h, wantDot);
+    bool full = hud::consumeFull() || modes::consumeFull();
+    hud::Rect rects[16];
+    int nrect = hud::collect(rects, 16);
+    if (full) {
+      for (int y = 0; y < LCD_HEIGHT; y += 120) {
+        int bh = min(120, LCD_HEIGHT - y); bh &= ~1;
+        pushRegion(0, y, LCD_WIDTH, bh, wantDot);
+      }
+    } else {
+      for (int i = 0; i < nrect; i++) pushRegion(rects[i].x, rects[i].y, rects[i].w, rects[i].h, wantDot);
+      if (modes::titleVisible(t)) pushRegion(140, 32, 186, 28, wantDot);
+      if (timer::active()) pushRegion(80, 388, 306, 24, wantDot);
+      if (modes::toastVisible(t)) pushRegion(120, 64, 226, 28, wantDot);
+    }
   }
   uint32_t tp1 = micros();
-  if (dotChange) {
+  if (modes::face() && dotChange) {
     pushRegion(DOT_X0, DOT_Y0, DOT_X1 - DOT_X0, DOT_Y1 - DOT_Y0, wantDot);
     dotShown = wantDot; dotDraws++;
     Serial.printf("dot: %s (ws %s session %s uplink %d)\n", wantDot ? "on" : "off",
                   voice::wsOpen ? "open" : "closed", voice::sessionReady ? "ready" : "-", (int)audio::uplinkEnabled);
+  } else if (dotChange) {
+    dotShown = wantDot;
   }
-  if (bandChange) {
+  if (modes::face() && bandChange) {
     int x = BAND_X0 & ~1, y = BAND_Y0 & ~1;
     int w = ((BAND_X0 + BAND_W + 1) & ~1) - x;
     int h = ((BAND_Y0 + BAND_H + 1) & ~1) - y;
@@ -374,20 +559,26 @@ void loop() {
     for (size_t i = 0; i < n; i += 3072) { mbedtls_base64_encode((unsigned char *)line, sizeof(line), &ol, p + i, min((size_t)3072, n - i)); line[ol] = 0; Serial.println(line); }
     Serial.println("DUMP_END"); Serial.setTxTimeoutMs(0); audio::dumpFrames = 0;
   }
+  static uint32_t lastMicLog = 0;
+  if (t - lastMicLog >= MIC_LOG_MS) {
+    lastMicLog = t;
+    audio::logMic("periodic");
+  }
   if (t - lastStatus >= 2000) {
     float sec = (t - fpsT0) / 1000.f; float fps = sec > 0 ? frames / sec : 0;
-    Serial.printf("status: %s expr %s/%s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
-                  "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | heap %u (min %u) psram %u\n",
+    Serial.printf("status: %s expr %s/%s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d mute %d touch %s es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
+                  "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | sens %s/%u gain %.2f gate %.0f vad %.2f | heap %u (min %u) psram %u\n",
       VS_NAME[voice::state], hud::exprName(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : "hold"),
       fps, frames ? (unsigned)(accRender / frames) : 0, frames ? (unsigned)(accPush / frames) : 0,
-      WiFi.status() == WL_CONNECTED ? "up" : "down", WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
+      wifi_mgr::radioIsOff() ? "off" : (wifi_mgr::online() ? "up" : (wifi_mgr::portalActive() ? "ap" : "down")), wifi_mgr::online() ? WiFi.RSSI() : 0,
       voice::wsOpen ? "open" : "closed", voice::sessionReady ? "ready" : "-",
-      (unsigned)voice::reconnects, (unsigned)voice::connectedSec(), (unsigned)audio::wakes, audio::stChunks ? (unsigned)(audio::stGate * 100 / audio::stChunks) : 0, (int)dotShown, audio::codecAttempt ? (audio::codecAttempt == 1 ? "ok@1" : audio::codecAttempt == 2 ? "ok@2" : audio::codecAttempt == 3 ? "ok@3" : audio::codecAttempt == 4 ? "ok@4" : "ok@5") : "FAIL", work::streamUp ? "up" : "down", (unsigned)work::rxMsgs, (unsigned)work::reconnects,
+      (unsigned)voice::reconnects, (unsigned)voice::connectedSec(), (unsigned)audio::wakes, audio::stChunks ? (unsigned)(audio::stGate * 100 / audio::stChunks) : 0, (int)dotShown, (int)audio::micMuted, !touch::ready() ? "off" : (tp.down ? "down" : "up"), audio::codecAttempt ? (audio::codecAttempt == 1 ? "ok@1" : audio::codecAttempt == 2 ? "ok@2" : audio::codecAttempt == 3 ? "ok@3" : audio::codecAttempt == 4 ? "ok@4" : "ok@5") : "FAIL", work::streamUp ? "up" : "down", (unsigned)work::rxMsgs, (unsigned)work::reconnects,
       voice::stUp / 1024.f / sec, (unsigned)voice::stUpSkip, voice::stDown / 1024.f / sec, (unsigned)(audio::play.used() / 32),
       (unsigned)audio::stUnderrun, (unsigned)audio::totUnderrun, (unsigned)audio::stStarveMs, (unsigned)audio::totStarveMs,
       audio::stPlayMinMs == 0xFFFFFFFF ? -1 : (int)audio::stPlayMinMs, (unsigned)voice::stDownGapMax, (unsigned)voice::stSendMaxMs,
       (unsigned)audio::stLoopMaxUs, (unsigned)audio::stWrMaxUs, (unsigned)audio::stI2sLate, (unsigned)audio::totI2sLate,
       audio::stMic, audio::stRef, audio::stOut, (float)audio::floorRms, audio::stChunks ? (unsigned)(audio::stPass * 100 / audio::stChunks) : 0, audio::stRefClip, audio::stUpDrop, (unsigned)audio::stAecUs, audio::chunk,
+      audio::sensName(), (unsigned)audio::sensitivity(), audio::micGain(), audio::gateThreshold(), audio::vadThreshold(),
       (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram());
     voice::stUp = voice::stDown = voice::stUpSkip = 0; audio::stMic = audio::stRef = audio::stOut = 0; audio::stRefClip = audio::stUnderrun = audio::stUpDrop = 0; audio::stPass = audio::stChunks = audio::stGate = 0;
     audio::stStarveMs = audio::stLoopMaxUs = audio::stWrMaxUs = audio::stI2sLate = 0; audio::stPlayMinMs = 0xFFFFFFFF; voice::stDownGapMax = voice::stSendMaxMs = 0;

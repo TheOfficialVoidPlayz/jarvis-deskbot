@@ -13,6 +13,11 @@
 #include "es8311.h"
 #include "es7210_mini.h"
 #include "ring.h"
+#include "config.h"
+#include <Preferences.h>
+#include <math.h>
+#include <string.h>
+#include <strings.h>
 
 #define AUD_RATE      16000
 #define PIN_MCLK      42
@@ -22,27 +27,12 @@
 #define PIN_DIN       10
 #define PIN_PA        46
 #define SPK_VOLUME    80      // ES8311 0..100 (BSP default 80)
-#define MIC_GAIN_DB   37.5f   // ES7210 MIC1/MIC2 PGA max (BSP default 24 dB measured far too quiet: speech peaks ~-43 dBFS at 30 dB)
-#define UPLINK_GAIN   8       // up to +18 dB digital gain after AEC (server VAD missed speech at -43 dBFS); limiter keeps peaks < -4 dBFS
-#define REF_GAIN_DB   24.f    // ES7210 MIC3 = playback reference (BSP applies the same 24 dB)
 
 // Echo handling: 1 = AEC (esp-sr) with the hardware loopback reference + residual gate while speaking
 //                0 = half duplex: uplink muted while the speaker plays (+ tail)
 #ifndef ECHO_MODE
 #define ECHO_MODE 1
 #endif
-#define BARGE_MIN     400     // post-AEC (pre-gain) RMS needed to pass mic audio while Jarvis is speaking (barge-in)...
-#define BARGE_REF     0.08f   // ...and at least this fraction of the reference RMS (measured residual echo ~0.017 x ref at 30 dB PGA)
-#define WAKE_MIN_RMS  300     // absolute floor for the local wake detector (was 150)
-#define WAKE_FLOOR_X  8.f     // ...and this multiple of the adaptive noise floor (was 6x)
-#define WAKE_SUSTAIN_MS 300   // voice-level energy must last this long (was 150 ms), <=32 ms dips tolerated
-// uplink noise gate while connected (xAI server_vad ignores "threshold", so we pre-gate locally):
-// below the gate the uplink is attenuated by GATE_ATTEN so room noise doesn't open server VAD turns
-#define GATE_MIN_RMS  180     // post-AEC pre-gain RMS that opens the gate...
-#define GATE_FLOOR_X  4.f     // ...or this multiple of the noise floor, whichever is higher
-#define GATE_OPEN_CH  3       // consecutive 16 ms chunks above threshold to open (~48 ms)
-#define GATE_HOLD_MS  900     // stay open this long after the last loud chunk (covers syllable gaps)
-#define GATE_ATTEN    0.08f   // ~-22 dB when closed
 #define PLAY_TAIL_MS  250     // speaker considered active this long after the last non-silent sample
 #define PLAY_PREBUF_MS 250   // jitter buffer before the first sample of each response
 #define PLAY_REBUF_MS  400   // after the 1st mid-response underrun refill this much; doubles per further underrun (max 3 s)
@@ -61,6 +51,15 @@ static volatile float micLevel = 0;         // 0..1 mic envelope for the listeni
 static float micEnv = 0;
 static volatile uint32_t lastLoudPlayMs = 0;
 static volatile bool uplinkEnabled = false; // net task: session ready
+static volatile bool micMuted = false;       // long-press / face-down privacy: do not enqueue mic audio
+static volatile float band[4] = {0, 0, 0, 0}; // low / low-mid / high-mid / high envelopes for the Arc Reactor
+static es8311_handle_t codec = nullptr;
+static volatile int volWant = SPK_VOLUME;
+static volatile int volNow = SPK_VOLUME;
+static volatile bool volDirty = false;
+static volatile bool chimeWant = false;
+static int chimeLeft = 0, chimePhase = 0, chimeNote = 0;
+static int nightVolSave = -1;
 static volatile bool wakeReq = false;       // local energy wake while disconnected
 static volatile bool drainAll = false;      // response.done received: play the tail even if < prebuffer
 // stats (reset by status printer)
@@ -74,6 +73,18 @@ static volatile uint32_t stAecUs = 0, stPass = 0, stChunks = 0, stGate = 0, wake
 static volatile float floorRms = 20.f;       // ambient level estimate (post-AEC RMS)
 static bool ok = false;
 static int codecAttempt = 0;   // attempt on which ES8311 init succeeded (0 = failed / not yet)
+// Runtime mic sensitivity (1..100). Audio task reads the live gain / gate / VAD values.
+static volatile uint8_t sensPct = MIC_SENS_DEFAULT;
+static volatile float liveGain = MIC_GAIN;
+static volatile float liveGate = (float)MIC_GATE_THRESHOLD;
+static volatile float liveVad = VAD_THRESHOLD;
+static volatile bool vadDirty = false;      // voice task: send a live turn_detection session.update
+static float hpfMicX = 0, hpfMicY = 0, hpfRefX = 0, hpfRefY = 0;
+static float gateEnv = MIC_GATE_ATTEN;
+static Preferences micPrefs;
+static bool micPrefsOk = false;
+static void loadSensitivity();
+static void logMic(const char *why);
 // ---- debug capture: raw 4-slot RX frames (pre-AEC) for offline checks, triggered over serial ----
 static int16_t *dumpBuf = nullptr; static volatile size_t dumpFrames = 0, dumpWant = 0;
 
@@ -127,6 +138,8 @@ static bool begin() {
     if (attempt < ES8311_TRIES) { i2cBusReset(); delay(20 * attempt); }
   }
   if (!es) { Serial.println("audio: ES8311 init failed after retries"); return false; }
+  codec = es;
+  volWant = volNow = SPK_VOLUME;
   es8311_voice_volume_set(es, SPK_VOLUME, NULL);
   if (!es7210::begin(es7210::MIC1 | es7210::MIC2 | es7210::MIC3, MIC_GAIN_DB, REF_GAIN_DB)) { Serial.println("audio: ES7210 init failed"); return false; }
   digitalWrite(PIN_PA, HIGH);                         // NS4150B enable, active high (BSP pa_reverted=false)
@@ -136,10 +149,163 @@ static bool begin() {
   chunk = aec_get_chunksize(aec);
 #endif
   Serial.printf("audio: ES8311+ES7210 ok, 16 kHz, TDM 4 slots, echo=%s chunk=%d\n", ECHO_MODE == 1 ? "AEC+gate" : "half-duplex", chunk);
+  loadSensitivity();
+  logMic("boot");
   ok = true; return true;
 }
 
 static inline float rms(const int16_t *x, int n) { float s = 0; for (int i = 0; i < n; i++) { float v = x[i]; s += v * v; } return sqrtf(s / n); }   // FPU float (double is soft-float on S3)
+
+static inline int16_t hpfStep(int16_t x, float &x1, float &y1) {
+  float y = (float)x - x1 + MIC_HPF_R * y1;
+  x1 = (float)x; y1 = y;
+  if (y > 32767.f) y = 32767.f;
+  if (y < -32768.f) y = -32768.f;
+  return (int16_t)y;
+}
+static void hpfBlock(int16_t *x, int n, float &x1, float &y1) {
+  for (int i = 0; i < n; i++) x[i] = hpfStep(x[i], x1, y1);
+}
+
+static const char *sensName() {
+  uint8_t p = sensPct;
+  if (p <= 33) return "low";
+  if (p <= 66) return "medium";
+  return "high";
+}
+static uint8_t sensitivity() { return sensPct; }
+static float vadThreshold() { return liveVad; }
+static int vadPrefixMs() { return VAD_PREFIX_MS; }
+static int vadSilenceMs() { return VAD_SILENCE_MS; }
+static float gateThreshold() { return liveGate; }
+static float micGain() { return liveGain; }
+
+static void applySensitivity(uint8_t pct, bool persist) {
+  if (pct < 1) pct = 1;
+  if (pct > 100) pct = 100;
+  float t = pct / 100.f;
+  // Higher percent = more sensitive: more digital gain, lower gate, lower server VAD threshold.
+  liveGain = MIC_GAIN * (0.62f + 0.76f * t);                 // 50% -> 1.00x MIC_GAIN
+  liveGate = (float)MIC_GATE_THRESHOLD * (1.42f - 0.84f * t); // 50% -> 1.00x gate
+  liveVad = 0.74f - 0.28f * t;                                // 50% -> 0.60
+  if (liveVad < 0.45f) liveVad = 0.45f;
+  if (liveVad > 0.80f) liveVad = 0.80f;
+  if (liveGate < 70.f) liveGate = 70.f;
+  sensPct = pct;
+  vadDirty = true;
+  if (persist && micPrefsOk) micPrefs.putUChar("sens", pct);
+  Serial.printf("mic: sensitivity %s/%u gain %.2f gate %.0f vad %.2f pga %.1f dB floor %.0f hpf %d Hz hang %d ms\n",
+                sensName(), (unsigned)pct, (float)liveGain, (float)liveGate, (float)liveVad,
+                MIC_GAIN_DB, (float)floorRms, MIC_HPF_HZ, MIC_GATE_HANG_MS);
+}
+
+static int parseSensitivity(const char *s) {
+  if (!s || !s[0]) return -1;
+  while (*s == ' ' || *s == '"' || *s == '\'') s++;
+  if (!strncasecmp(s, "low", 3) || !strcasecmp(s, "quiet") || !strcasecmp(s, "down") ||
+      !strcasecmp(s, "lower") || !strcasecmp(s, "decrease") || !strcasecmp(s, "reduce")) return MIC_SENS_LOW;
+  if (!strncasecmp(s, "med", 3) || !strcasecmp(s, "normal") || !strcasecmp(s, "default")) return MIC_SENS_MED;
+  if (!strncasecmp(s, "high", 4) || !strcasecmp(s, "up") || !strcasecmp(s, "max") ||
+      !strcasecmp(s, "raise") || !strcasecmp(s, "higher") || !strcasecmp(s, "increase")) return MIC_SENS_HIGH;
+  char *end = nullptr;
+  float v = strtof(s, &end);
+  if (end == s) return -1;
+  if (v > 0.f && v <= 1.f) v *= 100.f;          // 0.7 -> 70%
+  int pct = (int)lroundf(v);
+  if (pct < 1) pct = 1;
+  if (pct > 100) pct = 100;
+  return pct;
+}
+
+static bool setSensitivityLevel(const char *level) {
+  int pct = parseSensitivity(level);
+  if (pct < 0) return false;
+  applySensitivity((uint8_t)pct, true);
+  return true;
+}
+static bool setSensitivityPercent(int pct) {
+  if (pct < 1 || pct > 100) return false;
+  applySensitivity((uint8_t)pct, true);
+  return true;
+}
+
+static void loadSensitivity() {
+  micPrefsOk = micPrefs.begin("jmic", false);
+  uint8_t pct = MIC_SENS_DEFAULT;
+  if (micPrefsOk) pct = micPrefs.getUChar("sens", MIC_SENS_DEFAULT);
+  else Serial.println("mic: NVS open failed, using medium sensitivity");
+  applySensitivity(pct, false);
+}
+
+static void logMic(const char *why) {
+  Serial.printf("mic: %s sens %s/%u gain %.2f pga %.1f dB adc %.1f dB gate %.0f floor %.0f vad %.2f prefix %d ms silence %d ms hpf %d Hz\n",
+                why ? why : "state", sensName(), (unsigned)sensPct, (float)liveGain, MIC_GAIN_DB, MIC_ADC_DB,
+                (float)liveGate, (float)floorRms, (float)liveVad, VAD_PREFIX_MS, VAD_SILENCE_MS, MIC_HPF_HZ);
+}
+
+static void setVolume(int pct) {
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  volWant = pct; volDirty = true;
+}
+static int volume() { return volNow; }
+static void requestChime() { chimeWant = true; }
+
+// ES8311 lives on the shared I2C bus. Call from the IMU task (or loop when the IMU is absent).
+static void applyVolumeIfNeeded() {
+  if (!volDirty || !codec) return;
+  int v = volWant;
+  volDirty = false;
+  if (es8311_voice_volume_set(codec, v, NULL) == ESP_OK) volNow = v;
+}
+
+static void feedBands(const int16_t *x, int n, float env) {
+  float lp = 0, hp = 0, e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+  for (int i = 0; i < n; i++) {
+    float s = (float)x[i];
+    lp += 0.08f * (s - lp);
+    float mid = s - lp;
+    hp += 0.35f * (mid - hp);
+    float hi = mid - hp;
+    e0 += lp * lp; e1 += mid * mid; e2 += hp * hp; e3 += hi * hi;
+  }
+  float inv = n > 0 ? 1.f / (float)n : 0;
+  float t0 = fminf(1.f, sqrtf(e0 * inv) / 3500.f);
+  float t1 = fminf(1.f, sqrtf(e1 * inv) / 2800.f);
+  float t2 = fminf(1.f, sqrtf(e2 * inv) / 2200.f);
+  float t3 = fminf(1.f, sqrtf(e3 * inv) / 1800.f);
+  float mix = env;
+  band[0] = band[0] + ((t0 > mix ? t0 : mix * 0.6f) - band[0]) * 0.35f;
+  band[1] = band[1] + (t1 - band[1]) * 0.35f;
+  band[2] = band[2] + (t2 - band[2]) * 0.40f;
+  band[3] = band[3] + (t3 - band[3]) * 0.45f;
+}
+
+// Two-note Stark chime mixed into the speaker without touching I2C.
+static void mixChime(int16_t *stereo, int n) {
+  if (chimeWant) {
+    chimeWant = false; chimeNote = 0; chimeLeft = AUD_RATE * 180 / 1000; chimePhase = 0;
+  }
+  if (chimeLeft <= 0 && chimeNote == 0) return;
+  static const float HZ[3] = { 784.f, 988.f, 1318.f };  // G5 B5 E6
+  for (int i = 0; i < n; i++) {
+    if (chimeLeft <= 0) {
+      chimeNote++;
+      if (chimeNote >= 3) { chimeNote = 0; chimeLeft = 0; break; }
+      chimeLeft = AUD_RATE * 160 / 1000; chimePhase = 0;
+    }
+    float t = (float)chimePhase / (float)AUD_RATE;
+    float env = 1.f;
+    int total = AUD_RATE * 160 / 1000;
+    int done = total - chimeLeft;
+    if (done < 80) env = done / 80.f;
+    if (chimeLeft < 400) env *= chimeLeft / 400.f;
+    int16_t s = (int16_t)(sinf(2.f * 3.14159265f * HZ[chimeNote] * t) * 9000.f * env);
+    int a = stereo[2 * i] + s; if (a > 32767) a = 32767; if (a < -32768) a = -32768;
+    stereo[2 * i] = stereo[2 * i + 1] = (int16_t)a;
+    chimePhase++; chimeLeft--;
+  }
+}
 
 static void task(void *) {
   int16_t *rxb = (int16_t *)heap_caps_malloc(chunk * 4 * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -159,6 +325,8 @@ static void task(void *) {
     if (dumpWant && dumpBuf) { size_t n = min((size_t)chunk, dumpWant - dumpFrames); memcpy(dumpBuf + dumpFrames * 4, rxb, n * 8); dumpFrames = dumpFrames + n; if (dumpFrames >= dumpWant) dumpWant = 0; }
     int clip = 0;
     for (int i = 0; i < chunk; i++) { mic[i] = rxb[4 * i + 0]; ref[i] = rxb[4 * i + 1]; if (ref[i] > 32000 || ref[i] < -32000) clip++; }
+    hpfBlock(mic, chunk, hpfMicX, hpfMicY);   // strip DC bias, desk rumble, fan hum before AEC / VAD
+    hpfBlock(ref, chunk, hpfRefX, hpfRefY);   // same filter on the playback reference so AEC stays matched
     uint32_t t0 = micros();
 #if ECHO_MODE == 1
     aec_process(aec, mic, ref, out);
@@ -191,6 +359,7 @@ static void task(void *) {
     if (n < need) memset((uint8_t *)pb + n, 0, need - n);
     float pr = rms(pb, chunk);
     for (int i = 0; i < chunk; i++) { txb[2 * i] = pb[i]; txb[2 * i + 1] = pb[i]; }
+    mixChime(txb, chunk);
     uint32_t tw = micros(); size_t w = 0; i2s_channel_write(tx, txb, chunk * 4, &w, pdMS_TO_TICKS(100)); tw = micros() - tw;
     if (tw > stWrMaxUs) stWrMaxUs = tw;
     uint32_t now = millis();
@@ -199,14 +368,11 @@ static void task(void *) {
     float tgt = fminf(1.f, pr / 5000.f); env += (tgt - env) * (tgt > env ? 0.6f : 0.2f); level = env;
     // ---- uplink ----
     float mr = rms(mic, chunk), rr = rms(ref, chunk), orr = rms(out, chunk);
-    float mtgt = fminf(1.f, mr / 4000.f);   // speech peaks land near 1; the face only uses this while listening
-    micEnv += (mtgt - micEnv) * (mtgt > micEnv ? 0.45f : 0.16f);
-    micLevel = micEnv;
     refEnv = rr > refEnv ? rr : refEnv * 0.9f;            // ref peak-hold, ~150 ms decay (covers echo tail)
     stMic = fmaxf(stMic, mr); stRef = fmaxf(stRef, rr); stOut = fmaxf(stOut, orr); stRefClip = stRefClip + clip;
     bool pass = true;
 #if ECHO_MODE == 1
-    if (playing && orr < fmaxf(BARGE_MIN, BARGE_REF * refEnv)) pass = false;   // residual-echo gate; loud near speech still barges in
+    if (playing && orr < fmaxf((float)BARGE_MIN, BARGE_REF * refEnv)) pass = false;   // residual-echo gate; loud near speech still barges in
 #else
     if (playing) pass = false;
 #endif
@@ -214,25 +380,58 @@ static void task(void *) {
     else {
       int pk = 0; for (int i = 0; i < chunk; i++) { int a = abs(out[i]); if (a > pk) pk = a; }
       pkEnv = pk > pkEnv ? pk : pkEnv * 0.995f;                          // fast attack, ~3 s release
-      float g = fminf((float)UPLINK_GAIN, 20000.f / fmaxf(1.f, pkEnv));
-      for (int i = 0; i < chunk; i++) { int v = (int)(out[i] * g); out[i] = v > 32767 ? 32767 : (v < -32768 ? -32768 : v); }
+      float g = fminf(liveGain, 20000.f / fmaxf(1.f, pkEnv));
+      for (int i = 0; i < chunk; i++) {
+        float v = out[i] * g;
+        // Soft clip above ~-4 dBFS so loud desk speech stays round instead of hard-edged.
+        float a = fabsf(v);
+        if (a > 20000.f) {
+          float over = (a - 20000.f) / 12767.f;
+          a = 20000.f + 12767.f * tanhf(over);
+          v = v < 0.f ? -a : a;
+        }
+        if (v > 32767.f) v = 32767.f;
+        if (v < -32768.f) v = -32768.f;
+        out[i] = (int16_t)v;
+      }
     }
     stPass = stPass + (pass ? 1 : 0); stChunks = stChunks + 1;
-    // local wake (used while the websocket is closed to save cost): ~150 ms of speech-level energy
-    // adaptive noise floor (slow up, fast down); wake = ~150 ms above max(WAKE_MIN, 6x floor), one gap chunk tolerated
-    if (!playing) floorRms = orr < floorRms ? floorRms + (orr - floorRms) * 0.2f : floorRms + (orr - floorRms) * 0.005f;
-    if (!uplinkEnabled && !playing) {
-      float thr = fmaxf(WAKE_MIN_RMS, WAKE_FLOOR_X * floorRms);
+    // Adaptive noise floor: fall quickly, rise slowly, and freeze while the gate is open so speech
+    // does not inflate the floor. Wake / gate thresholds ride on top of this estimate.
+    bool gateOpen = (int32_t)(now - gateUntil) < 0;
+    if (!playing && !gateOpen) {
+      if (orr < floorRms) floorRms = floorRms + (orr - floorRms) * 0.25f;
+      else floorRms = floorRms + (orr - floorRms) * 0.004f;
+    }
+    if (floorRms < 8.f) floorRms = 8.f;
+    if (!uplinkEnabled && !playing && !micMuted) {
+      float thr = fmaxf((float)WAKE_MIN_RMS, WAKE_FLOOR_X * floorRms);
       if (orr > thr) { loud++; gap = 0; } else if (loud && ++gap > 2) { loud = 0; gap = 0; }
       if (loud * chunk >= AUD_RATE * WAKE_SUSTAIN_MS / 1000) { wakeReq = true; wakes = wakes + 1; loud = 0; gap = 0; }
     } else { loud = 0; gap = 0; }
-    // uplink noise gate (only when not playing; during playback the residual-echo gate above applies)
+    // Smooth noise gate with hysteresis + hangover. Closed-gate audio is attenuated so room hum
+    // stays quiet for both xAI Realtime and the Arc Reactor visualizer.
+    float openThr = fmaxf(liveGate, MIC_GATE_FLOOR_X * floorRms);
+    float closeThr = openThr * MIC_GATE_HYST;
     if (pass && !playing) {
-      if (orr > fmaxf(GATE_MIN_RMS, GATE_FLOOR_X * floorRms)) { if (++gateRun >= GATE_OPEN_CH) gateUntil = now + GATE_HOLD_MS; } else gateRun = 0;
-      if ((int32_t)(now - gateUntil) >= 0) { for (int i = 0; i < chunk; i++) out[i] = (int16_t)(out[i] * GATE_ATTEN); }
-      else stGate = stGate + 1;
+      bool loudChunk = gateOpen ? (orr > closeThr) : (orr > openThr);
+      if (loudChunk) { if (++gateRun >= MIC_GATE_OPEN_CH) gateUntil = now + MIC_GATE_HANG_MS; }
+      else gateRun = 0;
+      gateOpen = (int32_t)(now - gateUntil) < 0;
+      float want = gateOpen ? 1.f : MIC_GATE_ATTEN;
+      gateEnv += (want - gateEnv) * (want > gateEnv ? MIC_GATE_ATTACK : MIC_GATE_RELEASE);
+      if (gateEnv < 0.999f) { for (int i = 0; i < chunk; i++) out[i] = (int16_t)(out[i] * gateEnv); }
+      if (gateOpen) stGate = stGate + 1;
+    } else if (!pass) {
+      gateEnv = MIC_GATE_ATTEN;
     }
-    if (up.space() >= (size_t)chunk * 2) up.write((uint8_t *)out, chunk * 2); else stUpDrop = stUpDrop + 1;
+    float gated = rms(out, chunk);
+    float mtgt = fminf(1.f, gated / 4000.f);   // speech peaks land near 1 after gain; face / visualizer use this
+    micEnv += (mtgt - micEnv) * (mtgt > micEnv ? 0.45f : 0.16f);
+    micLevel = micEnv;
+    feedBands(playing || pr > 200 ? pb : out, chunk, playing ? env : micEnv);
+    if (micMuted) { /* voice task discards anything already queued; do not write speech */ }
+    else if (up.space() >= (size_t)chunk * 2) up.write((uint8_t *)out, chunk * 2); else stUpDrop = stUpDrop + 1;
   }
 }
 }  // namespace audio

@@ -2,18 +2,12 @@
 // Jarvis work-status feed: long-lived HTTPS JSON stream from ntfy.sh/<topic>/json on its own low-priority task (core 1, prio 1,
 // below audio's 6), so it never takes time from audio. Only parses and publishes state; drawing happens in loop().
 // Modified for the Jarvis Deskbot fork: topic may come from secrets.h (NTFY_TOPIC_S) or from ntfy_topic.h.
-// The topic is never logged.
+// The topic is never logged. A non-empty topic starts the stream even when ENABLE_NTFY is 0.
+// Messages prefixed with "SAY: " (or JSON with a "say" field, or "text" starting with SAY:) are queued for the voice session.
 #include <NetworkClientSecure.h>
 #include "hud.h"
-#if ENABLE_NTFY
-#include "secrets.h"
-#if __has_include("ntfy_topic.h")
-#include "ntfy_topic.h"   // optional override: python3 gen_topic.py (from ntfy_topic.txt)
-#endif
-#ifndef NTFY_TOPIC
-#define NTFY_TOPIC NTFY_TOPIC_S
-#endif
-#endif
+#include "ntfy_cfg.h"
+#include "say.h"
 
 namespace work {
 enum WState : uint8_t { W_NONE, W_THINKING, W_TYPING, W_WAIT, W_DONE, W_IDLE };
@@ -25,6 +19,7 @@ static volatile bool streamUp = false; static volatile uint32_t rxMsgs = 0, reco
 struct Snap { WState st; char text[128]; uint32_t seq, at; };
 static Snap snapshot() { Snap s; portENTER_CRITICAL(&wmux); s.st = wstate; memcpy(s.text, wtext, sizeof(wtext)); s.seq = wseq; s.at = wAt; portEXIT_CRITICAL(&wmux); return s; }
 static void clearIfSeq(uint32_t seq) { portENTER_CRITICAL(&wmux); if (wseq == seq) { wstate = W_NONE; wtext[0] = 0; wseq++; } portEXIT_CRITICAL(&wmux); }
+static bool topicReady() { return ntfyTopicSet(); }
 
 static bool apply(const String &st, const String &tx) {
   WState s = W_NONE;
@@ -36,22 +31,47 @@ static bool apply(const String &st, const String &tx) {
   return true;
 }
 
+static bool stripSay(String &s) {
+  if (s.length() < 4) return false;
+  if (!(s[0] == 'S' && s[1] == 'A' && s[2] == 'Y' && s[3] == ':')) return false;
+  s = s.substring(4);
+  s.trim();
+  return s.length() > 0;
+}
+
+static void queueSay(const String &tx) {
+  sayq::push(tx.c_str());
+  rxMsgs++;
+  Serial.printf("work: SAY queued, %u chars\n", (unsigned)tx.length());
+}
+
 // one ntfy JSON line: {"id":..,"event":"message",...,"message":"{\"state\":\"typing\",\"text\":\"...\"}"}
+// or a plain spoken reply: {"message":"SAY: Your next meeting is at 3, Sir."}
 static void handleLine(const char *ln) {
   String ev; if (!voice::jstr(ln, "event", ev) || ev != "message") return;
   const char *m = strstr(ln, "\"message\":\""); if (!m) return;
   String body; if (!voice::jstr(ln, "message", body, m)) return;
-  String st, tx, ex;
+  String spoken = body;
+  if (stripSay(spoken)) { queueSay(spoken); return; }
+  String st, tx, ex, say;
   voice::jstr(body.c_str(), "state", st); voice::jstr(body.c_str(), "text", tx); voice::jstr(body.c_str(), "expr", ex);
+  voice::jstr(body.c_str(), "say", say);
+  if (say.length()) queueSay(say);
+  else {
+    String maybe = tx;
+    if (stripSay(maybe)) queueSay(maybe);
+  }
   if (ex.length()) {
     if (hud::command(ex.c_str())) Serial.printf("expr: ntfy %s -> %s\n", ex.c_str(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : hud::exprName()));
     else Serial.println("expr: ntfy name ignored");
   }
-  if (!st.length()) { if (!ex.length()) Serial.println("work: message without state ignored"); return; }
+  if (!st.length()) {
+    if (!ex.length() && !say.length() && !tx.length()) Serial.println("work: message without state ignored");
+    return;
+  }
   apply(st, tx);
 }
 
-#if ENABLE_NTFY   // direct ntfy.sh client: core 1, prio 1, one persistent stream, backoff 10 s -> 120 s
 static volatile int lastErr = 0;
 static void task(void *) {
   NetworkClientSecure c; uint32_t backoff = 10000;
@@ -59,7 +79,7 @@ static void task(void *) {
   c.setCACert(NTFY_ROOT_CA);               // explicit anchors: ISRG Root X2 + X1 (chain ntfy.sh <- YE1 <- Root YE <- X2)
   c.setHandshakeTimeout(20);
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) { delay(2000); continue; }
+    if (WiFi.status() != WL_CONNECTED) { delay(2000); continue; }   // offline / radio-off: wait without spinning TLS
     uint32_t heapIn = heap_caps_get_free_size(MALLOC_CAP_INTERNAL), blkIn = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     uint32_t t0 = millis();
     if (!c.connect("ntfy.sh", 443)) {
@@ -99,5 +119,4 @@ static void task(void *) {
     delay(backoff); backoff = min<uint32_t>(backoff * 2, 120000);
   }
 }
-#endif
 }  // namespace work
