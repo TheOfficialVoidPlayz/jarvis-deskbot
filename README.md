@@ -26,7 +26,7 @@ When the PCA9685 and the two MG90S arrive, wire the driver to SDA 18 / SCL 16 an
 
 `REQUIRE_WAKE_WORD` in that same file defaults to `1`. Jarvis stays silent unless the utterance contains his name. Matching is case-insensitive and accepts common mishearings (`Jarvis`, `Jarvus`, `Jarvas`, `Jervis`, and a few close spellings such as `Jarvice`). Anything else produces no reply audio and no transcript turn; the face returns to idle, and the serial log prints `wake: ignored (no wake word)`. Serial `t`, `w`, and `m`, a servo or `ask_jarvis` tool follow-up, and a spoken ntfy `SAY:` reply still speak. Set `REQUIRE_WAKE_WORD` to `0` to answer every utterance.
 
-The voice session advertises xAI's built-in `web_search` and `x_search` tools, plus the on-device `ask_jarvis` function. Public lookups stay on the deskbot. Anything that needs Logen's accounts, PC, calendar, email, files, finance, Discord, or GitHub goes to the main Jarvis assistant. Setup for that bridge is in [Transcript webhook, ask_jarvis, and ntfy](#transcript-webhook-ask_jarvis-and-ntfy).
+The voice session advertises xAI's built-in `web_search` and `x_search` tools, plus the on-device `ask_jarvis` function and the local tools in [Voice commands](#voice-commands). Public lookups stay on the deskbot. Anything that needs Logen's accounts, PC, calendar, email, files, finance, Discord, or GitHub goes to the main Jarvis assistant. Setup for that bridge is in [Transcript webhook, ask_jarvis, and ntfy](#transcript-webhook-ask_jarvis-and-ntfy). Tool follow-ups still speak when `REQUIRE_WAKE_WORD` is `1`.
 
 ## Face
 
@@ -66,13 +66,60 @@ expr auto
 
 `expr demo` cycles all nine. `expr auto` gives the face back to the state machine. `expr ?` prints the list. The single-key debug commands (`s0`, `s1`, `m`, `t`, `w`, `d`) are still there. `m` injects a motor test only when a PCA9685 was found; otherwise the serial log says the test was skipped.
 
+## Screen modes
+
+Swipe left or right on the glass to cycle four Stark-HUD modes. A short title pill appears at the top of the disc.
+
+| Mode | Voice name | What it shows |
+| --- | --- | --- |
+| Jarvis Face & HUD | `face` | Animated eyes, Arc-Reactor rings, drag eye-tracking. Default. |
+| Stark Clock & System Dial | `clock` | NTP time in `America/Chicago` (`CST6CDT,M3.2.0,M11.1.0`), radial seconds arc, date, Wi-Fi RSSI arc, wake-word / ntfy / session dots, uptime. |
+| Countdown / Pomodoro | `timer` | Glowing circular progress, `MM:SS`, and the timer label. |
+| Arc Reactor visualizer | `visualizer` | Sound-reactive radial ring driven by live mic and playback band energy. |
+
+On the Face HUD, a running timer also draws a mini `MM:SS` indicator. Double-tap on Face cycles the colour theme: `cyan` Classic Jarvis, `gold` Iron Man, `crimson` Mark-85 Alert, `emerald` Stealth, `ice` White-Blue.
+
 ## Touch
 
 The glass is a CST9217 on the board I2C bus (SDA 15, SCL 14, address `0x5A`, reset GPIO 40, interrupt GPIO 11), read by SensorLib's `TouchDrvCST92xx` in `firmware/voice_buddy/touch.h`. If the controller does not answer, setup logs `touch: CST9217 not found` and continues with the face and the voice.
 
-- **Drag or hold:** the eyes follow the finger and ignore the IMU gaze until you lift it.
-- **Short tap:** a brief happy face. A tap reconnects the voice session when the socket is closed, and stops playback when Jarvis is talking.
-- **Long-press (about one second):** mute or unmute the microphone. While muted, uplink audio stops, the listening dot goes out, and the face stays unimpressed until the next long-press.
+| Gesture | Action |
+| --- | --- |
+| Drag or hold | Eyes follow the finger and ignore the IMU gaze until you lift it. |
+| Short tap (Face / Clock / Visualizer) | Brief happy face. Reconnects the voice session when the socket is closed, and stops playback when Jarvis is talking. |
+| Short tap (Timer) | Start or pause a 25:00 Pomodoro if no timer is set; otherwise pause or resume the live countdown. |
+| Double-tap (Face) | Cycle the HUD colour theme. |
+| Double-tap (Timer) | Reset the countdown. |
+| Horizontal swipe left / right | Next / previous screen mode. |
+| Long-press (about one second) | Mute or unmute the microphone. While muted, uplink audio stops, the listening dot goes out, and the face stays unimpressed until the next long-press. |
+
+## IMU gestures
+
+The QMI8658 is read on the same I2C bus. Gestures are debounced in `firmware/voice_buddy/gestures.h`.
+
+| Gesture | Action |
+| --- | --- |
+| Gentle shake | Brief `surprised` expression, wakes the panel from idle dim, and wakes or reconnects the voice session if it is idle. Desk vibration alone does not fire it. |
+| Face-down for more than 1.2 s | Instant privacy mute and a dimmed panel. Picking the board back upright unmutes and restores brightness, unless a long-press mute is still held. |
+
+## Idle dim
+
+After `IDLE_DIM_SEC` (default 300) with no speech, touch, shake, or running timer, the AMOLED dims. Any touch, shake, incoming ntfy reply, or voice activity restores the previous brightness. Night mode, user brightness, face-down privacy, and idle dim all compose into one CO5300 brightness command (`0x51`).
+
+## Voice commands
+
+These local function tools sit in `session.update` next to `web_search`, `x_search`, `ask_jarvis`, and (when a PCA9685 answered) `move_servo`.
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `set_timer` | `seconds`, optional `label` | Starts the countdown. At `00:00` the ES8311 plays a short chime, the ring flashes, and Jarvis announces it. |
+| `cancel_timer` | — | Clears the live timer. |
+| `set_hud_theme` | `cyan`, `gold`, `crimson`, `emerald`, `ice` | Recolours the HUD. |
+| `set_brightness` | `percent` 10–100 | Sets AMOLED brightness. |
+| `set_night_mode` | `enabled` true/false | Dims the panel, switches to a low-glow clock / sleepy face, and lowers volume. |
+| `set_volume` | `percent` 0–100 | Sets ES8311 speaker volume on the fly. |
+| `set_mode` | `face`, `clock`, `timer`, `visualizer` | Switches the round display. "Show the clock" / "Arc Reactor mode". |
+| `set_expression` | `happy`, `thinking`, `surprised`, `unimpressed`, `sleepy`, `idle` | Holds that HUD mood briefly, then returns to the state machine. |
 
 **ntfy** (the work-status feed). The stream starts when `NTFY_TOPIC_S` (or `ntfy_topic.h`) is non-empty. `ENABLE_NTFY` in `voice_buddy.ino` is no longer required for that. A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts a work state, an expression, or a spoken reply:
 
@@ -130,7 +177,7 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli 1.6.1, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,298,775 bytes, 41% of the 3 MB app partition. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,316,067 bytes, 41% of the 3 MB app partition, with 70,004 bytes of static RAM. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
 
 ## Transcript webhook, ask_jarvis, and ntfy
 
@@ -179,7 +226,7 @@ The main Jarvis assistant can publish on that topic while it works, and the desk
 
 | Path | Contents |
 | --- | --- |
-| `firmware/voice_buddy` | Full firmware: face, Grok Voice, servos, optional webhook and ntfy |
+| `firmware/voice_buddy` | Full firmware: face, modes, Grok Voice, servos, optional webhook and ntfy |
 | `firmware/face_loop` | HUD face only. Boots into `expr demo` |
 | `firmware/servo_snippet` | PCA9685 helper and the `move_servo` tool definition |
 | `firmware/ble_rssi_test` | Bluetooth RSSI test between two boards |

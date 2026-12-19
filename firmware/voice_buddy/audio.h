@@ -61,7 +61,15 @@ static volatile float micLevel = 0;         // 0..1 mic envelope for the listeni
 static float micEnv = 0;
 static volatile uint32_t lastLoudPlayMs = 0;
 static volatile bool uplinkEnabled = false; // net task: session ready
-static volatile bool micMuted = false;       // long-press privacy: do not enqueue mic audio
+static volatile bool micMuted = false;       // long-press / face-down privacy: do not enqueue mic audio
+static volatile float band[4] = {0, 0, 0, 0}; // low / low-mid / high-mid / high envelopes for the Arc Reactor
+static es8311_handle_t codec = nullptr;
+static volatile int volWant = SPK_VOLUME;
+static volatile int volNow = SPK_VOLUME;
+static volatile bool volDirty = false;
+static volatile bool chimeWant = false;
+static int chimeLeft = 0, chimePhase = 0, chimeNote = 0;
+static int nightVolSave = -1;
 static volatile bool wakeReq = false;       // local energy wake while disconnected
 static volatile bool drainAll = false;      // response.done received: play the tail even if < prebuffer
 // stats (reset by status printer)
@@ -128,6 +136,8 @@ static bool begin() {
     if (attempt < ES8311_TRIES) { i2cBusReset(); delay(20 * attempt); }
   }
   if (!es) { Serial.println("audio: ES8311 init failed after retries"); return false; }
+  codec = es;
+  volWant = volNow = SPK_VOLUME;
   es8311_voice_volume_set(es, SPK_VOLUME, NULL);
   if (!es7210::begin(es7210::MIC1 | es7210::MIC2 | es7210::MIC3, MIC_GAIN_DB, REF_GAIN_DB)) { Serial.println("audio: ES7210 init failed"); return false; }
   digitalWrite(PIN_PA, HIGH);                         // NS4150B enable, active high (BSP pa_reverted=false)
@@ -141,6 +151,70 @@ static bool begin() {
 }
 
 static inline float rms(const int16_t *x, int n) { float s = 0; for (int i = 0; i < n; i++) { float v = x[i]; s += v * v; } return sqrtf(s / n); }   // FPU float (double is soft-float on S3)
+
+static void setVolume(int pct) {
+  if (pct < 0) pct = 0;
+  if (pct > 100) pct = 100;
+  volWant = pct; volDirty = true;
+}
+static int volume() { return volNow; }
+static void requestChime() { chimeWant = true; }
+
+// ES8311 lives on the shared I2C bus. Call from the IMU task (or loop when the IMU is absent).
+static void applyVolumeIfNeeded() {
+  if (!volDirty || !codec) return;
+  int v = volWant;
+  volDirty = false;
+  if (es8311_voice_volume_set(codec, v, NULL) == ESP_OK) volNow = v;
+}
+
+static void feedBands(const int16_t *x, int n, float env) {
+  float lp = 0, hp = 0, e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+  for (int i = 0; i < n; i++) {
+    float s = (float)x[i];
+    lp += 0.08f * (s - lp);
+    float mid = s - lp;
+    hp += 0.35f * (mid - hp);
+    float hi = mid - hp;
+    e0 += lp * lp; e1 += mid * mid; e2 += hp * hp; e3 += hi * hi;
+  }
+  float inv = n > 0 ? 1.f / (float)n : 0;
+  float t0 = fminf(1.f, sqrtf(e0 * inv) / 3500.f);
+  float t1 = fminf(1.f, sqrtf(e1 * inv) / 2800.f);
+  float t2 = fminf(1.f, sqrtf(e2 * inv) / 2200.f);
+  float t3 = fminf(1.f, sqrtf(e3 * inv) / 1800.f);
+  float mix = env;
+  band[0] = band[0] + ((t0 > mix ? t0 : mix * 0.6f) - band[0]) * 0.35f;
+  band[1] = band[1] + (t1 - band[1]) * 0.35f;
+  band[2] = band[2] + (t2 - band[2]) * 0.40f;
+  band[3] = band[3] + (t3 - band[3]) * 0.45f;
+}
+
+// Two-note Stark chime mixed into the speaker without touching I2C.
+static void mixChime(int16_t *stereo, int n) {
+  if (chimeWant) {
+    chimeWant = false; chimeNote = 0; chimeLeft = AUD_RATE * 180 / 1000; chimePhase = 0;
+  }
+  if (chimeLeft <= 0 && chimeNote == 0) return;
+  static const float HZ[3] = { 784.f, 988.f, 1318.f };  // G5 B5 E6
+  for (int i = 0; i < n; i++) {
+    if (chimeLeft <= 0) {
+      chimeNote++;
+      if (chimeNote >= 3) { chimeNote = 0; chimeLeft = 0; break; }
+      chimeLeft = AUD_RATE * 160 / 1000; chimePhase = 0;
+    }
+    float t = (float)chimePhase / (float)AUD_RATE;
+    float env = 1.f;
+    int total = AUD_RATE * 160 / 1000;
+    int done = total - chimeLeft;
+    if (done < 80) env = done / 80.f;
+    if (chimeLeft < 400) env *= chimeLeft / 400.f;
+    int16_t s = (int16_t)(sinf(2.f * 3.14159265f * HZ[chimeNote] * t) * 9000.f * env);
+    int a = stereo[2 * i] + s; if (a > 32767) a = 32767; if (a < -32768) a = -32768;
+    stereo[2 * i] = stereo[2 * i + 1] = (int16_t)a;
+    chimePhase++; chimeLeft--;
+  }
+}
 
 static void task(void *) {
   int16_t *rxb = (int16_t *)heap_caps_malloc(chunk * 4 * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -192,12 +266,14 @@ static void task(void *) {
     if (n < need) memset((uint8_t *)pb + n, 0, need - n);
     float pr = rms(pb, chunk);
     for (int i = 0; i < chunk; i++) { txb[2 * i] = pb[i]; txb[2 * i + 1] = pb[i]; }
+    mixChime(txb, chunk);
     uint32_t tw = micros(); size_t w = 0; i2s_channel_write(tx, txb, chunk * 4, &w, pdMS_TO_TICKS(100)); tw = micros() - tw;
     if (tw > stWrMaxUs) stWrMaxUs = tw;
     uint32_t now = millis();
     if (pr > 200) lastLoudPlayMs = now;
     playing = (now - lastLoudPlayMs) < PLAY_TAIL_MS;
     float tgt = fminf(1.f, pr / 5000.f); env += (tgt - env) * (tgt > env ? 0.6f : 0.2f); level = env;
+    feedBands(playing || pr > 200 ? pb : mic, chunk, playing ? env : micEnv);
     // ---- uplink ----
     float mr = rms(mic, chunk), rr = rms(ref, chunk), orr = rms(out, chunk);
     float mtgt = fminf(1.f, mr / 4000.f);   // speech peaks land near 1; the face only uses this while listening

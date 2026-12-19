@@ -8,7 +8,8 @@
 //
 // begin() never blocks boot: a missing controller is logged and ignored.
 // poll() touches Wire and must run on the task that already owns it (the IMU task,
-// or loop() when the IMU did not start). snapshot / takeTap / takeLong are for loop().
+// or loop() when the IMU did not start). snapshot / takeTap / takeLong / takeDouble /
+// takeSwipe are for loop(). A tap is delayed ~280 ms so a double-tap can win.
 #include <Arduino.h>
 #include <Wire.h>
 #include "TouchDrvCSTXXX.hpp"
@@ -25,6 +26,9 @@ static constexpr int CY = 233;
 static constexpr uint32_t LONG_MS = 1000;
 static constexpr uint32_t TAP_MIN_MS = 40;
 static constexpr int SLOP2 = 28 * 28;          // past this, a press is a drag
+static constexpr int SWIPE_DX = 78;            // horizontal travel that counts as a mode swipe
+static constexpr uint32_t SWIPE_MS = 650;
+static constexpr uint32_t DOUBLE_MS = 280;
 static constexpr float GAZE_X = 30.f;          // px, inside the HUD eye-travel clamp
 static constexpr float GAZE_Y = 22.f;
 
@@ -34,7 +38,10 @@ static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static bool finger = false;
 static int16_t px = CX, py = CY;
 static float gx = 0, gy = 0;
-static uint8_t taps = 0, longs = 0;
+static uint8_t taps = 0, longs = 0, doubles = 0;
+static int8_t swipe = 0;                       // -1 left, +1 right, 0 none
+static bool pendingTap = false;
+static uint32_t pendingTapAt = 0;
 
 struct Snap { bool down; int x, y; float gx, gy; };
 
@@ -96,6 +103,31 @@ static bool takeLong() {
   return hit;
 }
 
+static bool takeDouble() {
+  bool hit = false;
+  portENTER_CRITICAL(&mux);
+  if (doubles) { doubles--; hit = true; }
+  portEXIT_CRITICAL(&mux);
+  return hit;
+}
+
+static int takeSwipe() {
+  int dir = 0;
+  portENTER_CRITICAL(&mux);
+  dir = swipe; swipe = 0;
+  portEXIT_CRITICAL(&mux);
+  return dir;
+}
+
+static void flushPendingTap(uint32_t now) {
+  portENTER_CRITICAL(&mux);
+  if (pendingTap && now - pendingTapAt >= DOUBLE_MS) {
+    pendingTap = false;
+    if (taps < 8) taps++;
+  }
+  portEXIT_CRITICAL(&mux);
+}
+
 static int clampScreen(int v) {
   if (v < 0) return 0;
   if (v >= SCREEN) return SCREEN - 1;
@@ -109,6 +141,7 @@ static void poll() {
   int16_t x[1] = {0}, y[1] = {0};
   uint8_t n = drv.getPoint(x, y, 1);
   uint32_t now = millis();
+  flushPendingTap(now);
   static bool down = false, moved = false, longFired = false;
   static uint8_t gaps = 0;
   static int x0 = 0, lastX = CX, lastY = CY;
@@ -136,8 +169,23 @@ static void poll() {
   if (!down) return;
   if (++gaps < 2) return;
   uint32_t held = now - t0;
-  if (!moved && !longFired && held >= TAP_MIN_MS && held < LONG_MS) {
-    portENTER_CRITICAL(&mux); if (taps < 8) taps++; portEXIT_CRITICAL(&mux);
+  int dx = lastX - x0, dy = lastY - y0;
+  int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+  bool isSwipe = adx >= SWIPE_DX && adx > ady + ady / 2 && held <= SWIPE_MS;
+  if (isSwipe) {
+    portENTER_CRITICAL(&mux);
+    swipe = (dx < 0) ? -1 : 1;
+    pendingTap = false;
+    portEXIT_CRITICAL(&mux);
+  } else if (!moved && !longFired && held >= TAP_MIN_MS && held < LONG_MS) {
+    portENTER_CRITICAL(&mux);
+    if (pendingTap && now - pendingTapAt < DOUBLE_MS) {
+      pendingTap = false;
+      if (doubles < 8) doubles++;
+    } else {
+      pendingTap = true; pendingTapAt = now;
+    }
+    portEXIT_CRITICAL(&mux);
   }
   down = false; gaps = 0;
   publish(false, lastX, lastY);

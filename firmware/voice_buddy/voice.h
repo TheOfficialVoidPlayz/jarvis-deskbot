@@ -12,6 +12,10 @@
 #include "servo.h"
 #include "wake_word.h"
 #include "say.h"
+#include "timer.h"
+#include "theme.h"
+#include "idle.h"
+#include "modes.h"
 
 // 1: every spoken turn must contain "Jarvis" (see voice_buddy.ino). 0: answer every VAD turn.
 #ifndef REQUIRE_WAKE_WORD
@@ -56,6 +60,12 @@ static String pendingFnOut; static int pendingFnCount = 0;
 static const char *findKey(const char *s, const char *key, const char *from);
 static void jesc(String &o, const char *s);
 static bool jstr(const char *s, const char *key, String &out, const char *from);
+static volatile bool shakeWakeReq = false;
+static volatile bool panelDirty = true;
+static uint8_t savedMode = 0;
+static int savedVol = SPK_VOLUME;
+static char timerSay[96] = "";
+static volatile bool timerSayWait = false;
 static void onFunctionCall(const String &name, const String &callId, const String &args) {
   String out;
   if (name == "move_servo") {
@@ -72,6 +82,76 @@ static void onFunctionCall(const String &name, const String &callId, const Strin
     else { out = "{\"ok\":true,\"channel\":" + String(ch) + ",\"action\":\"" + act + "\"";
            if (sa == servo::A_ANGLE) out += ",\"angle_deg\":" + String(clamped);
            out += ",\"note\":\"motion started (about 2 s), limited to +/-30 deg\"}"; }
+  } else if (name == "set_timer") {
+    float sec = 0; const char *ps = findKey(args.c_str(), "seconds", nullptr);
+    if (ps) sec = (*ps == '"') ? atof(ps + 1) : atof(ps);
+    String lab; jstr(args.c_str(), "label", lab, nullptr);
+    if (sec < 1.f) sec = 1.f;
+    if (sec > (float)timer::MAX_SEC) sec = (float)timer::MAX_SEC;
+    timer::start((uint32_t)lroundf(sec), lab.length() ? lab.c_str() : "TIMER", millis());
+    modes::invalidate();
+    idle::poke(millis());
+    out = "{\"ok\":true,\"seconds\":" + String((int)lroundf(sec)) + ",\"label\":\"";
+    jesc(out, timer::caption()); out += "\"}";
+    Serial.printf("function_call: set_timer %.0f \"%s\"\n", sec, timer::caption());
+  } else if (name == "cancel_timer") {
+    timer::cancel(); modes::invalidate();
+    out = "{\"ok\":true,\"note\":\"timer cancelled\"}";
+    Serial.println("function_call: cancel_timer");
+  } else if (name == "set_hud_theme") {
+    String th; jstr(args.c_str(), "theme", th, nullptr);
+    if (theme::setName(th.c_str())) {
+      hud::invalidate(); modes::invalidate();
+      out = "{\"ok\":true,\"theme\":\""; out += theme::name(); out += "\"}";
+    } else out = "{\"ok\":false,\"error\":\"theme must be cyan, gold, crimson, emerald, or ice\"}";
+    Serial.printf("function_call: set_hud_theme %s -> %s\n", th.c_str(), theme::name());
+  } else if (name == "set_brightness") {
+    float pct = 100; const char *pp = findKey(args.c_str(), "percent", nullptr);
+    if (pp) pct = (*pp == '"') ? atof(pp + 1) : atof(pp);
+    idle::setBrightness((int)lroundf(pct)); panelDirty = true; idle::poke(millis());
+    out = "{\"ok\":true,\"percent\":" + String((int)idle::brightness()) + "}";
+    Serial.printf("function_call: set_brightness %d\n", (int)idle::brightness());
+  } else if (name == "set_night_mode") {
+    bool en = false; const char *pe = findKey(args.c_str(), "enabled", nullptr);
+    if (pe) {
+      if (!strncmp(pe, "true", 4) || *pe == '1') en = true;
+      else if (*pe == '"') en = (pe[1] == 't' || pe[1] == '1' || pe[1] == 'T');
+    }
+    if (en && !idle::nightOn()) {
+      savedMode = modes::id(); savedVol = audio::volume();
+      idle::setNight(true); audio::setVolume(savedVol > 28 ? 28 : savedVol);
+      modes::setId(modes::CLOCK, millis()); hud::command("sleepy");
+    } else if (!en && idle::nightOn()) {
+      idle::setNight(false); audio::setVolume(savedVol);
+      modes::setId((modes::Id)savedMode, millis()); hud::command("auto");
+    }
+    panelDirty = true; idle::poke(millis()); modes::invalidate();
+    out = en ? "{\"ok\":true,\"night\":true}" : "{\"ok\":true,\"night\":false}";
+    Serial.printf("function_call: set_night_mode %d\n", (int)en);
+  } else if (name == "set_volume") {
+    float pct = 80; const char *pv = findKey(args.c_str(), "percent", nullptr);
+    if (pv) pct = (*pv == '"') ? atof(pv + 1) : atof(pv);
+    audio::setVolume((int)lroundf(pct));
+    out = "{\"ok\":true,\"percent\":" + String(audio::volWant) + "}";
+    Serial.printf("function_call: set_volume %d\n", audio::volWant);
+  } else if (name == "set_mode") {
+    String md; jstr(args.c_str(), "mode", md, nullptr);
+    if (modes::setName(md.c_str(), millis())) {
+      idle::poke(millis());
+      out = "{\"ok\":true,\"mode\":\""; out += modes::key(); out += "\"}";
+    } else out = "{\"ok\":false,\"error\":\"mode must be face, clock, timer, or visualizer\"}";
+    Serial.printf("function_call: set_mode %s -> %s\n", md.c_str(), modes::key());
+  } else if (name == "set_expression") {
+    String md; jstr(args.c_str(), "mood", md, nullptr);
+    if (!md.length()) jstr(args.c_str(), "expression", md, nullptr);
+    bool ok = hud::command(md.c_str());
+    if (ok) {
+      uint8_t e = (uint8_t)hud::overrideId();
+      if (e < hud::EX_COUNT) hud::poke(e, md == "sleepy" ? 8000 : 2800, millis());
+      hud::command("auto");
+      out = "{\"ok\":true,\"mood\":\""; jesc(out, md.c_str()); out += "\"}";
+    } else out = "{\"ok\":false,\"error\":\"mood must be happy, thinking, surprised, unimpressed, sleepy, or idle\"}";
+    Serial.printf("function_call: set_expression %s\n", md.c_str());
   } else if (name == "ask_jarvis") {
     String req; jstr(args.c_str(), "request", req, nullptr);
     if (!req.length()) req = userText.length() ? userText : String("Sir asked for help");
@@ -153,7 +233,7 @@ static void jesc(String &o, const char *s) {
 }
 
 static bool sendSessionUpdate() {
-  String j; j.reserve(12288);
+  String j; j.reserve(20480);
   j += "{\"type\":\"session.update\",\"session\":{\"voice\":\"" XAI_VOICE "\",\"instructions\":\"";
   jesc(j, JARVIS_INSTRUCTIONS);
   jesc(j, servo::present() ? JARVIS_SERVO_INSTRUCTIONS : JARVIS_NOSERVO_INSTRUCTIONS);
@@ -175,7 +255,46 @@ static bool sendSessionUpdate() {
        "Use this instead of guessing. After calling, give a brief acknowledgement such as On it, Sir.\","
        "\"parameters\":{\"type\":\"object\",\"properties\":{"
        "\"request\":{\"type\":\"string\",\"description\":\"Concise description of what Sir wants Jarvis to check or do\"}},"
-       "\"required\":[\"request\"]}}";
+       "\"required\":[\"request\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_timer\","
+       "\"description\":\"Start an on-device countdown timer. Use when Sir asks for a timer, reminder, or Pomodoro.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"seconds\":{\"type\":\"number\",\"description\":\"Countdown length in seconds\"},"
+       "\"label\":{\"type\":\"string\",\"description\":\"Short label such as tea or pomodoro\"}},"
+       "\"required\":[\"seconds\"]}},"
+       "{\"type\":\"function\",\"name\":\"cancel_timer\","
+       "\"description\":\"Cancel the active on-device countdown timer.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{}}},"
+       "{\"type\":\"function\",\"name\":\"set_hud_theme\","
+       "\"description\":\"Change the HUD colour theme.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"theme\":{\"type\":\"string\",\"enum\":[\"cyan\",\"gold\",\"crimson\",\"emerald\",\"ice\"]}},"
+       "\"required\":[\"theme\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_brightness\","
+       "\"description\":\"Set the round AMOLED brightness from 10 to 100 percent.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"percent\":{\"type\":\"number\",\"description\":\"Brightness percent, 10 to 100\"}},"
+       "\"required\":[\"percent\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_night_mode\","
+       "\"description\":\"Enable or disable night mode: dim display, sleepy clock, lower volume.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"enabled\":{\"type\":\"boolean\"}},"
+       "\"required\":[\"enabled\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_volume\","
+       "\"description\":\"Set speaker volume from 0 to 100 percent.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"percent\":{\"type\":\"number\"}},"
+       "\"required\":[\"percent\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_mode\","
+       "\"description\":\"Switch the round display mode. face is the HUD eyes, clock is the Stark dial, timer is the countdown ring, visualizer is the Arc Reactor.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"mode\":{\"type\":\"string\",\"enum\":[\"face\",\"clock\",\"timer\",\"visualizer\"]}},"
+       "\"required\":[\"mode\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_expression\","
+       "\"description\":\"Show a HUD facial expression on cue.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"mood\":{\"type\":\"string\",\"enum\":[\"happy\",\"thinking\",\"surprised\",\"unimpressed\",\"sleepy\",\"idle\"]}},"
+       "\"required\":[\"mood\"]}}";
   if (servo::present()) {
     j += ",{\"type\":\"function\",\"name\":\"move_servo\","
          "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
@@ -408,7 +527,7 @@ static void wifiUp() {
   Serial.println("wifi: connecting (SSID not logged)");
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(100);
-  if (WiFi.status() == WL_CONNECTED) { static bool ntp = false; if (!ntp) { configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com"); ntp = true; } }
+  if (WiFi.status() == WL_CONNECTED) { static bool ntp = false; if (!ntp) { configTzTime("CST6CDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.google.com"); ntp = true; } }
   if (WiFi.status() == WL_CONNECTED) Serial.printf("wifi: connected ip=%s rssi=%d dBm ch=%d\n", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), (int)WiFi.channel());
   else { Serial.printf("wifi: failed (status %d)\n", WiFi.status()); strlcpy(errMsg, "no wifi", sizeof(errMsg)); setState(VS_ERROR); }
 }
@@ -467,7 +586,9 @@ static void task(void *) {
       if (!sessionReady) { size_t u = audio::up.used(); if (u > PREROLL_BYTES) audio::up.skip((u - PREROLL_BYTES) & ~1u); }
       if (testReq && !want) { want = true; Serial.println("test: connecting for long reply"); }
       if (audio::wakeReq) { audio::wakeReq = false; if (!want) Serial.println("wake: local voice energy -> connecting"); want = true; }
+      if (shakeWakeReq) { shakeWakeReq = false; if (!want) Serial.println("wake: shake -> connecting"); want = true; lastActivity = millis(); }
       if (sayq::waiting()) { lastActivity = millis(); if (!want) Serial.println("say: reconnecting to speak main Jarvis reply"); want = true; }
+      if (timerSayWait) { lastActivity = millis(); if (!want) Serial.println("timer: reconnecting to announce"); want = true; }
       if (want && millis() >= nextTry) {
         if (wsUp()) { backoff = 1000; }
         else { nextTry = millis() + backoff; backoff = min<uint32_t>(backoff * 2, (lastHttp == 401 || lastHttp == 403) ? 300000 : 30000); }
@@ -550,6 +671,22 @@ static void task(void *) {
     if (responseActive && now - lastRx > 15000) { Serial.println("watchdog: reply stalled 15 s, resetting"); responseActive = false; audio::drainAll = true; }
     if (audio::playing) lastActivity = now;
     if (sayq::waiting()) lastActivity = now;
+    if (timerSayWait && sessionReady && !responseActive && expectResponse == 0 && !needResponse &&
+        state != VS_LISTENING && !audio::playing && audio::play.used() == 0) {
+      String item; item.reserve(280);
+      item += "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"";
+      String prompt = "(Timer complete) Speak this exact result concisely to Sir, in one short sentence. Do not add extra commentary: ";
+      prompt += timerSay[0] ? timerSay : "Sir, the timer is complete.";
+      jesc(item, prompt.c_str());
+      item += "\"}]}}";
+      if (ws.sendText(item.c_str(), item.length())) {
+        timerSayWait = false; hadSpeech = true; lastActivity = now; needResponse = false;
+        userText = "[TIMER] complete";
+        sendResponseCreate();
+        Serial.println("timer: speaking completion");
+      }
+    }
+    if (timerSayWait) lastActivity = now;
     if (wsOpen && sessionReady && state == VS_IDLE && !responseActive && !audio::playing && now - lastActivity > IDLE_CLOSE_MS) {
       Serial.printf("idle: closing after %lu ms idle (session %lu ms)\n", now - lastActivity, now - wsOpenedAt);
       wsDown(hadSpeech ? "idle 15 s, saving cost; local voice wakes it" : "no speech 15 s after connect"); want = false;
