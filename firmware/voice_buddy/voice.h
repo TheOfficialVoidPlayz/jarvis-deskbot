@@ -11,6 +11,7 @@
 #include "summary.h"
 #include "servo.h"
 #include "wake_word.h"
+#include "say.h"
 
 // 1: every spoken turn must contain "Jarvis" (see voice_buddy.ino). 0: answer every VAD turn.
 #ifndef REQUIRE_WAKE_WORD
@@ -71,6 +72,17 @@ static void onFunctionCall(const String &name, const String &callId, const Strin
     else { out = "{\"ok\":true,\"channel\":" + String(ch) + ",\"action\":\"" + act + "\"";
            if (sa == servo::A_ANGLE) out += ",\"angle_deg\":" + String(clamped);
            out += ",\"note\":\"motion started (about 2 s), limited to +/-30 deg\"}"; }
+  } else if (name == "ask_jarvis") {
+    String req; jstr(args.c_str(), "request", req, nullptr);
+    if (!req.length()) req = userText.length() ? userText : String("Sir asked for help");
+    Serial.printf("function_call: ask_jarvis request_len=%u\n", (unsigned)req.length());
+    if (!summary::commandConfigured()) {
+      out = "{\"status\":\"not_configured\",\"note\":\"SUMMARY_URL_S is not set in secrets.h\"}";
+    } else if (summary::dispatchCommand(req)) {
+      out = "{\"status\":\"dispatched\",\"note\":\"Main Jarvis is handling this now and will reply shortly.\"}";
+    } else {
+      out = "{\"status\":\"error\",\"note\":\"Could not queue the request.\"}";
+    }
   } else {
     Serial.printf("function_call: unknown tool %s\n", name.c_str());
     out = "{\"ok\":false,\"error\":\"unknown tool\"}";
@@ -141,7 +153,7 @@ static void jesc(String &o, const char *s) {
 }
 
 static bool sendSessionUpdate() {
-  String j; j.reserve(6144);
+  String j; j.reserve(12288);
   j += "{\"type\":\"session.update\",\"session\":{\"voice\":\"" XAI_VOICE "\",\"instructions\":\"";
   jesc(j, JARVIS_INSTRUCTIONS);
   jesc(j, servo::present() ? JARVIS_SERVO_INSTRUCTIONS : JARVIS_NOSERVO_INSTRUCTIONS);
@@ -156,18 +168,26 @@ static bool sendSessionUpdate() {
   if (wakeRequired()) j += ",\"keyterms\":[\"Jarvis\"]";
   j += "}},"
        "\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\",\"speed\":" XAI_SPEED "}}";
-  // Advertise move_servo only when a driver answered at boot. Otherwise the model is not asked to move anything.
+  // Built-in xAI tools run server-side. ask_jarvis is a client function. move_servo is advertised only when a driver answered at boot.
+  j += ",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"x_search\"},"
+       "{\"type\":\"function\",\"name\":\"ask_jarvis\","
+       "\"description\":\"Ask the main Jarvis assistant to check or do something that needs Sir's personal accounts, PC, calendar, email, files, finance, Discord, or GitHub. "
+       "Use this instead of guessing. After calling, give a brief acknowledgement such as On it, Sir.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"request\":{\"type\":\"string\",\"description\":\"Concise description of what Sir wants Jarvis to check or do\"}},"
+       "\"required\":[\"request\"]}}";
   if (servo::present()) {
-    j += ",\"tools\":[{\"type\":\"function\",\"name\":\"move_servo\","
+    j += ",{\"type\":\"function\",\"name\":\"move_servo\","
          "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
          "e.g. '모터 0번 움직여봐' or 'move motor 1'. Default action is wiggle (center, +25, -25, center). Motion is limited to +/-30 degrees from center.\","
          "\"parameters\":{\"type\":\"object\",\"properties\":{"
          "\"channel\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"Servo channel: 0 or 1\"},"
          "\"action\":{\"type\":\"string\",\"enum\":[\"wiggle\",\"center\",\"angle\"],\"description\":\"wiggle (default), center, or angle\"},"
          "\"angle_deg\":{\"type\":\"number\",\"description\":\"Only for action=angle: offset from center in degrees, -30..30\"}},"
-         "\"required\":[\"channel\"]}}]";
+         "\"required\":[\"channel\"]}}";
   }
-  j += "}}";
+  j += "]}";
+  j += "}";
   return ws.sendText(j.c_str(), j.length());
 }
 
@@ -447,6 +467,7 @@ static void task(void *) {
       if (!sessionReady) { size_t u = audio::up.used(); if (u > PREROLL_BYTES) audio::up.skip((u - PREROLL_BYTES) & ~1u); }
       if (testReq && !want) { want = true; Serial.println("test: connecting for long reply"); }
       if (audio::wakeReq) { audio::wakeReq = false; if (!want) Serial.println("wake: local voice energy -> connecting"); want = true; }
+      if (sayq::waiting()) { lastActivity = millis(); if (!want) Serial.println("say: reconnecting to speak main Jarvis reply"); want = true; }
       if (want && millis() >= nextTry) {
         if (wsUp()) { backoff = 1000; }
         else { nextTry = millis() + backoff; backoff = min<uint32_t>(backoff * 2, (lastHttp == 401 || lastHttp == 403) ? 300000 : 30000); }
@@ -502,12 +523,33 @@ static void task(void *) {
     if (needResponse && wakeHit && !rejectUtterance && sessionReady && !responseActive && expectResponse == 0 && now >= needResponseAt) {
       needResponse = false; sendResponseCreate(); Serial.println("wake: response.create");
     }
+    // Spoken ntfy reply: inject after the current response and playback finish. Bypasses the wake-word gate.
+    if (sayq::waiting() && sessionReady && !responseActive && expectResponse == 0 && !needResponse &&
+        state != VS_LISTENING && !audio::playing && audio::play.used() == 0) {
+      String spoken;
+      if (sayq::peek(spoken) && spoken.length()) {
+        String item; item.reserve(spoken.length() + 220);
+        item += "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"";
+        String prompt = "(Main Jarvis reply) Speak this exact result concisely to Sir, in one or two short sentences. Do not add extra commentary: ";
+        prompt += spoken;
+        jesc(item, prompt.c_str());
+        item += "\"}]}}";
+        if (ws.sendText(item.c_str(), item.length())) {
+          sayq::take(spoken);
+          hadSpeech = true; lastActivity = now; needResponse = false;
+          userText = "[SAY] main Jarvis reply";
+          sendResponseCreate();
+          Serial.printf("say: speaking main Jarvis reply (%u chars)\n", (unsigned)spoken.length());
+        }
+      }
+    }
     if (state == VS_DONE && now - stateMs > 900) setState(VS_IDLE);
     uint32_t thinkLimit = (!wakeRequired() || wakeHit || needResponse) ? 8000 : 1500;
     if (state == VS_THINKING && !responseActive && now - stateMs > thinkLimit) setState(VS_IDLE);    // VAD blip, or no wake word and no transcript
     if (state == VS_LISTENING && now - stateMs > 30000) setState(VS_IDLE);
     if (responseActive && now - lastRx > 15000) { Serial.println("watchdog: reply stalled 15 s, resetting"); responseActive = false; audio::drainAll = true; }
     if (audio::playing) lastActivity = now;
+    if (sayq::waiting()) lastActivity = now;
     if (wsOpen && sessionReady && state == VS_IDLE && !responseActive && !audio::playing && now - lastActivity > IDLE_CLOSE_MS) {
       Serial.printf("idle: closing after %lu ms idle (session %lu ms)\n", now - lastActivity, now - wsOpenedAt);
       wsDown(hadSpeech ? "idle 15 s, saving cost; local voice wakes it" : "no speech 15 s after connect"); want = false;

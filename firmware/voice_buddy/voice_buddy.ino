@@ -18,7 +18,7 @@
 #include <Wire.h>
 #include "SensorQMI8658.hpp"
 #ifndef ENABLE_NTFY
-#define ENABLE_NTFY 0   // optional ntfy.sh work-status feed: set 1 and set NTFY_TOPIC_S in secrets.h (see README)
+#define ENABLE_NTFY 0   // optional force-on for the ntfy.sh feed. A non-empty NTFY_TOPIC_S also starts it (see README)
 #endif
 #ifndef TLS_PSRAM
 #define TLS_PSRAM 1     // route mbedTLS allocations >= 4 KB (record buffers) to PSRAM; core is built INTERNAL_MEM_ALLOC
@@ -159,11 +159,13 @@ void setup() {
   // and with lwIP's fixed 5.7 KB TCP window any late read stalls the sender -> downlink fell to ~8 kB/s < 32 kB/s real time).
   // The task blocks (delay/socket waits) whenever idle, so the face still gets the rest of core 1.
   xTaskCreatePinnedToCore(voice::task, "voice", 12288, nullptr, 3, nullptr, 1);
-  summary::begin();   // session transcript webhook: core 1, prio 1 (never on the audio path)
+  summary::begin();   // session transcript webhook + live ask_jarvis commands: core 1, prio 1 (never on the audio path)
   // work-status feed: core 1, prio 1 (= loop). NOT core 0: its TLS handshake (RSA chain verify, seconds of CPU) at prio 1 on core 0
   // starved IDLE0 next to the audio task and tripped the task watchdog (only IDLE0 is watched). Audio (core 0, prio 6) is untouched.
+  // Starts when NTFY_TOPIC_S / ntfy_topic.h is set. ENABLE_NTFY remains as a documented flag; an empty topic still stays off.
+  if (work::topicReady()) xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
 #if ENABLE_NTFY
-  xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
+  else Serial.println("work: ENABLE_NTFY is 1 but the ntfy topic is empty");
 #endif
   Serial.printf("voice_buddy started, heap %u psram %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 }
@@ -309,6 +311,7 @@ void loop() {
   in.mic = audio::micLevel;
   if (imuOk) { in.tiltX = s.ox; in.tiltY = s.oy; in.roll = s.rot; }
   if (s.dizzy) hud::poke(hud::EX_SURPRISED, 800, t);   // a shake still startles him
+  if (sayq::takePulse()) hud::poke(hud::EX_HAPPY, 900, t);   // brief HUD pulse when a spoken ntfy reply arrives
   in.base = baseExpr(t, in);
   touch::Snap tp = touch::snapshot();
   if (tp.down) {                       // finger wins over the IMU gaze until it lifts

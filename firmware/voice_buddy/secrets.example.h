@@ -4,10 +4,14 @@
 #define WIFI_SSID_S   "your-wifi-name"
 #define WIFI_PASS_S   "your-wifi-password"
 #define XAI_KEY_S     "your-xai-api-key"     // https://console.x.ai
-// Optional: POST each voice session transcript to a webhook. Leave empty to disable.
+// Optional: HTTPS webhook for the main Jarvis assistant.
+// Used for (1) the session transcript POST when a voice socket closes, and
+// (2) live ask_jarvis commands while a conversation is in progress.
+// Leave SUMMARY_URL_S empty to disable both. ask_jarvis then reports that it is not configured.
 #define SUMMARY_URL_S ""
 #define SUMMARY_KEY_S ""
-// Optional: ntfy.sh topic for the work-status feed. Used when ENABLE_NTFY is 1
-// (voice_buddy.ino) and ntfy_topic.h is not present. Replace the placeholder
-// with your own topic. The feed stays off while ENABLE_NTFY is 0.
-#define NTFY_TOPIC_S "your-ntfy-topic"
+// Optional: ntfy.sh topic. When this is non-empty (or ntfy_topic.h is present), the board
+// keeps a long-lived https://ntfy.sh/<topic>/json stream open. Work-status JSON still drives
+// the HUD band. A message prefixed with "SAY: " is spoken aloud through the voice session.
+// Leave empty if main Jarvis should reply only in Logen's app chat.
+#define NTFY_TOPIC_S ""
