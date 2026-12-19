@@ -20,6 +20,7 @@
 #include "keys.h"
 #include "govee.h"
 #include "music.h"
+#include "mem.h"
 
 // 1: every spoken turn must contain "Jarvis" (see voice_buddy.ino). 0: answer every VAD turn.
 #ifndef REQUIRE_WAKE_WORD
@@ -337,27 +338,60 @@ static void jesc(String &o, const char *s) {
   }
 }
 
+static char *sessBuf = nullptr;
+static size_t sessCap = 24 * 1024;
+static size_t sessLen = 0;
+static bool sessReady() {
+  if (!sessBuf) sessBuf = (char *)heap_caps_malloc(sessCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  sessLen = 0;
+  if (sessBuf) sessBuf[0] = 0;
+  return sessBuf != nullptr;
+}
+static void sessAdd(const char *s) {
+  if (!sessBuf || !s) return;
+  size_t n = strlen(s);
+  if (sessLen + n + 1 > sessCap) return;
+  memcpy(sessBuf + sessLen, s, n);
+  sessLen += n;
+  sessBuf[sessLen] = 0;
+}
+static void sessAddEsc(const char *s) {
+  if (!s) return;
+  for (; *s; s++) {
+    char ch = *s;
+    if (ch == '"' || ch == '\\') { char t[3] = {'\\', ch, 0}; sessAdd(t); }
+    else if (ch == '\n') sessAdd("\\n");
+    else if (ch == '\r') {}
+    else if ((uint8_t)ch < 0x20) sessAdd(" ");
+    else { char t[2] = {ch, 0}; sessAdd(t); }
+  }
+}
+static void sessAddNum(const char *fmt, float v) {
+  char b[24]; snprintf(b, sizeof(b), fmt, v); sessAdd(b);
+}
+
 static bool sendSessionUpdate() {
-  String j; j.reserve(32768);
-  j += "{\"type\":\"session.update\",\"session\":{\"voice\":\"" XAI_VOICE "\",\"instructions\":\"";
-  jesc(j, JARVIS_INSTRUCTIONS);
-  jesc(j, servo::present() ? JARVIS_SERVO_INSTRUCTIONS : JARVIS_NOSERVO_INSTRUCTIONS);
+  if (!sessReady()) { Serial.println("session.update: no PSRAM buffer"); return false; }
+  memLog("before session.update");
+  sessAdd("{\"type\":\"session.update\",\"session\":{\"voice\":\"" XAI_VOICE "\",\"instructions\":\"");
+  sessAddEsc(JARVIS_INSTRUCTIONS);
+  sessAddEsc(servo::present() ? JARVIS_SERVO_INSTRUCTIONS : JARVIS_NOSERVO_INSTRUCTIONS);
   // create_response/interrupt_response false: VAD + grok-transcribe still run, but the server should
   // not speak or barge in until we send response.create. xAI has ignored create_response in the
   // past, so a transcript without the wake word also cancels and drops any audio that starts.
-  j += "\",\"turn_detection\":{\"type\":\"server_vad\"";
-  j += ",\"threshold\":"; j += String(audio::vadThreshold(), 2);
-  j += ",\"prefix_padding_ms\":"; j += String(audio::vadPrefixMs());
-  j += ",\"silence_duration_ms\":"; j += String(audio::vadSilenceMs());
-  if (wakeRequired()) j += ",\"create_response\":false,\"interrupt_response\":false";
-  j += "},\"reasoning\":{\"effort\":\"none\"},\"resumption\":{\"enabled\":true},"
+  sessAdd("\",\"turn_detection\":{\"type\":\"server_vad\"");
+  sessAdd(",\"threshold\":"); sessAddNum("%.2f", audio::vadThreshold());
+  sessAdd(",\"prefix_padding_ms\":"); sessAddNum("%.0f", (float)audio::vadPrefixMs());
+  sessAdd(",\"silence_duration_ms\":"); sessAddNum("%.0f", (float)audio::vadSilenceMs());
+  if (wakeRequired()) sessAdd(",\"create_response\":false,\"interrupt_response\":false");
+  sessAdd("},\"reasoning\":{\"effort\":\"none\"},\"resumption\":{\"enabled\":true},"
        "\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\","
-       "\"transcription\":{\"model\":\"grok-transcribe\"";
-  if (wakeRequired()) j += ",\"keyterms\":[\"Jarvis\"]";
-  j += "}},"
-       "\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\",\"speed\":" XAI_SPEED "}}";
+       "\"transcription\":{\"model\":\"grok-transcribe\"");
+  if (wakeRequired()) sessAdd(",\"keyterms\":[\"Jarvis\"]");
+  sessAdd("}},"
+       "\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\",\"speed\":" XAI_SPEED "}}");
   // Built-in xAI tools run server-side. ask_jarvis is a client function. move_servo is advertised only when a driver answered at boot.
-  j += ",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"x_search\"},"
+  sessAdd(",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"x_search\"},"
        "{\"type\":\"function\",\"name\":\"ask_jarvis\","
        "\"description\":\"Ask the main Jarvis assistant to check or do something that needs Sir's personal accounts, PC, calendar, email, files, finance, Discord, GitHub, YouTube Music, or Windows media controls such as play a song, pause, next track, or volume. "
        "Use this instead of guessing. After calling, give a brief acknowledgement such as On it, Sir.\","
@@ -438,20 +472,22 @@ static bool sendSessionUpdate() {
        "\"required\":[\"station_or_url\"]}},"
        "{\"type\":\"function\",\"name\":\"stop_music\","
        "\"description\":\"Stop Deskbot internet radio playback.\","
-       "\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
+       "\"parameters\":{\"type\":\"object\",\"properties\":{}}}");
   if (servo::present()) {
-    j += ",{\"type\":\"function\",\"name\":\"move_servo\","
+    sessAdd(",{\"type\":\"function\",\"name\":\"move_servo\","
          "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
          "e.g. '모터 0번 움직여봐' or 'move motor 1'. Default action is wiggle (center, +25, -25, center). Motion is limited to +/-30 degrees from center.\","
          "\"parameters\":{\"type\":\"object\",\"properties\":{"
          "\"channel\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"Servo channel: 0 or 1\"},"
          "\"action\":{\"type\":\"string\",\"enum\":[\"wiggle\",\"center\",\"angle\"],\"description\":\"wiggle (default), center, or angle\"},"
          "\"angle_deg\":{\"type\":\"number\",\"description\":\"Only for action=angle: offset from center in degrees, -30..30\"}},"
-         "\"required\":[\"channel\"]}}";
+         "\"required\":[\"channel\"]}}");
   }
-  j += "]}";
-  j += "}";
-  bool ok = ws.sendText(j.c_str(), j.length());
+  sessAdd("]}");
+  sessAdd("}");
+  Serial.printf("session.update: %u bytes\n", (unsigned)sessLen);
+  bool ok = ws.sendText(sessBuf, sessLen);
+  memLog(ok ? "after session.update" : "session.update send failed");
   if (ok) audio::vadDirty = false;
   return ok;
 }
@@ -659,8 +695,12 @@ static bool pollFrame() {
   }
   if (op != 0) msgOp = op;                           // 0 = continuation
   if (msgOp == 0x2) {                                // binary = assistant audio, stream straight into the ring
-    static uint8_t tmp[8192]; uint64_t left = len;
-    while (left) { size_t n = left > sizeof(tmp) ? sizeof(tmp) : left; if (!ws.readExact(tmp, n)) return false; left -= n;
+    static uint8_t *tmp = nullptr;
+    if (!tmp) tmp = (uint8_t *)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) tmp = (uint8_t *)heap_caps_malloc(8192, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!tmp) return false;
+    uint64_t left = len;
+    while (left) { size_t n = left > 8192 ? 8192 : left; if (!ws.readExact(tmp, n)) return false; left -= n;
       stDown += n;
       { uint32_t nm = millis(); if (lastDownMs && responseActive) { uint32_t g = nm - lastDownMs; if (g > stDownGapMax) stDownGapMax = g; if (g > rsDownGapMax) rsDownGapMax = g; } lastDownMs = nm; }
       if (firstAudio && !dropAudio) { firstAudio = false; if (tStop) Serial.printf("latency: first audio %lu ms after speech_stopped\n", millis() - tStop); }
@@ -716,7 +756,8 @@ static void wsDown(const char *why) {
 
 static void task(void *) {
   msg = (uint8_t *)heap_caps_malloc(msgCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  uint8_t *ub = (uint8_t *)heap_caps_malloc(UPLINK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  uint8_t *ub = (uint8_t *)heap_caps_malloc(UPLINK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!ub) ub = (uint8_t *)heap_caps_malloc(UPLINK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   uint32_t backoff = 1000, nextTry = 0; bool want = true;   // connect once at boot
   wifi_mgr::bootConnect();
   if (wifi_mgr::online()) govee::requestDiscover();

@@ -38,6 +38,7 @@
 #include "keys.h"
 #include "govee.h"
 #include "music.h"
+#include "mem.h"
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);   // render + overlays + long status printf exceeded the default 8 KB
 
 // ---- IMU -> screen axis mapping (unchanged from face_loop) ----
@@ -179,11 +180,12 @@ void setup() {
   // work-status feed: core 1, prio 1 (= loop). NOT core 0: its TLS handshake (RSA chain verify, seconds of CPU) at prio 1 on core 0
   // starved IDLE0 next to the audio task and tripped the task watchdog (only IDLE0 is watched). Audio (core 0, prio 6) is untouched.
   // Starts when NTFY_TOPIC_S / ntfy_topic.h is set. ENABLE_NTFY remains as a documented flag; an empty topic still stays off.
-  if (work::topicReady()) xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
+  if (work::topicReady()) startTaskPsram(work::task, "ntfy", 8192, 1, 1);
 #if ENABLE_NTFY
   else Serial.println("work: ENABLE_NTFY is 1 but the ntfy topic is empty");
 #endif
   Serial.printf("voice_buddy started, heap %u psram %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+  memLog("boot");
 }
 
 // Map the voice / work-status state onto a HUD expression. A serial or ntfy "expr" override wins inside hud::tick.
@@ -587,7 +589,7 @@ void loop() {
   if (t - lastStatus >= 2000) {
     float sec = (t - fpsT0) / 1000.f; float fps = sec > 0 ? frames / sec : 0;
     Serial.printf("status: %s expr %s/%s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d mute %d touch %s es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
-                  "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | sens %s/%u gain %.2f gate %.0f vad %.2f | heap %u (min %u) psram %u\n",
+                  "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | sens %s/%u gain %.2f gate %.0f vad %.2f | heap %u (min %u) psram %u | int %u (blk %u)\n",
       VS_NAME[voice::state], hud::exprName(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : "hold"),
       fps, frames ? (unsigned)(accRender / frames) : 0, frames ? (unsigned)(accPush / frames) : 0,
       wifi_mgr::radioIsOff() ? "off" : (wifi_mgr::online() ? "up" : (wifi_mgr::portalActive() ? "ap" : "down")), wifi_mgr::online() ? WiFi.RSSI() : 0,
@@ -599,7 +601,8 @@ void loop() {
       (unsigned)audio::stLoopMaxUs, (unsigned)audio::stWrMaxUs, (unsigned)audio::stI2sLate, (unsigned)audio::totI2sLate,
       audio::stMic, audio::stRef, audio::stOut, (float)audio::floorRms, audio::stChunks ? (unsigned)(audio::stPass * 100 / audio::stChunks) : 0, audio::stRefClip, audio::stUpDrop, (unsigned)audio::stAecUs, audio::chunk,
       audio::sensName(), (unsigned)audio::sensitivity(), audio::micGain(), audio::gateThreshold(), audio::vadThreshold(),
-      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram());
+      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram(),
+      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     voice::stUp = voice::stDown = voice::stUpSkip = 0; audio::stMic = audio::stRef = audio::stOut = 0; audio::stRefClip = audio::stUnderrun = audio::stUpDrop = 0; audio::stPass = audio::stChunks = audio::stGate = 0;
     audio::stStarveMs = audio::stLoopMaxUs = audio::stWrMaxUs = audio::stI2sLate = 0; audio::stPlayMinMs = 0xFFFFFFFF; voice::stDownGapMax = voice::stSendMaxMs = 0;
     lastStatus = t; fpsT0 = t; frames = 0; accRender = accPush = accArea = 0;

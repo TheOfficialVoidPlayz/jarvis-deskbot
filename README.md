@@ -201,7 +201,7 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,432,035 bytes, 45% of the 3 MB app partition, with 75,228 bytes of static RAM. The same size holds for an old-style `secrets.h` without `GOVEE_API_KEY_S` and for a new-style file that defines it. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,432,963 bytes, 45% of the 3 MB app partition, with 67,052 bytes of static RAM. The same size holds for an old-style `secrets.h` without `GOVEE_API_KEY_S` and for a new-style file that defines it. The periodic serial status line ends with `int <freeInternal> (blk <largestInternalBlock>)` so internal DRAM headroom can be checked on the board. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
 
 ## Portable Wi-Fi and Offline Mode
 

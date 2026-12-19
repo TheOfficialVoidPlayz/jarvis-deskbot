@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include "ring.h"
+#include "mem.h"
 
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_NO_SIMD
@@ -295,7 +296,8 @@ static void pushResampled(const int16_t *pcmIn, int samples, int channels, int h
 static void task(void *) {
   uint8_t *mp3 = (uint8_t *)heap_caps_malloc(MP3_BUF, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   int16_t *frame = (int16_t *)heap_caps_malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  mp3dec_t *dec = (mp3dec_t *)heap_caps_malloc(sizeof(mp3dec_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  mp3dec_t *dec = (mp3dec_t *)heap_caps_malloc(sizeof(mp3dec_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!dec) dec = (mp3dec_t *)heap_caps_malloc(sizeof(mp3dec_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!mp3 || !frame || !dec) {
     Serial.println("music: alloc failed");
     vTaskDelete(nullptr);
@@ -386,7 +388,7 @@ static void task(void *) {
 
 static void begin() {
   if (!pcm.init(PCM_RING)) Serial.println("music: PCM ring alloc failed");
-  xTaskCreatePinnedToCore(task, "music", 20480, nullptr, 2, nullptr, 1);
+  startTaskPsram(task, "music", 20480, 2, 1);
 }
 
 }  // namespace music

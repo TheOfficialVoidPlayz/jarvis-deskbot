@@ -9,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include "keys.h"
+#include "mem.h"
 
 namespace govee {
 
@@ -433,7 +434,7 @@ static void task(void *) {
 
 static void begin() {
   q = xQueueCreate(2, sizeof(Job));
-  xTaskCreatePinnedToCore(task, "govee", 12288, nullptr, 1, nullptr, 1);
+  startTaskPsram(task, "govee", 16384, 1, 1);
 }
 
 }  // namespace govee

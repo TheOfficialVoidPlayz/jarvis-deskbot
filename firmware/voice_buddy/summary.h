@@ -9,6 +9,7 @@
 #include "secrets.h"
 #include "ntfy_cfg.h"
 #include "keys.h"
+#include "mem.h"
 
 namespace summary {
 #define SUM_CAP   (32 * 1024)          // session buffer cap; oldest turns dropped beyond this
@@ -153,7 +154,7 @@ static void cmdTask(void *) {
 static void begin() {
   q = xQueueCreate(4, sizeof(Job));
   cmdQ = xQueueCreate(4, sizeof(CmdJob));
-  xTaskCreatePinnedToCore(task, "summary", 8192, nullptr, 1, nullptr, 1);
-  xTaskCreatePinnedToCore(cmdTask, "askjarvis", 8192, nullptr, 1, nullptr, 1);
+  startTaskPsram(task, "summary", 8192, 1, 1);
+  startTaskPsram(cmdTask, "askjarvis", 8192, 1, 1);
 }
 }  // namespace summary
