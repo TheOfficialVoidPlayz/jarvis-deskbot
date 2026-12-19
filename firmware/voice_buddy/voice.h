@@ -144,6 +144,30 @@ static void onFunctionCall(const String &name, const String &callId, const Strin
       out = "{\"ok\":true,\"mode\":\""; out += modes::key(); out += "\"}";
     } else out = "{\"ok\":false,\"error\":\"mode must be face, clock, timer, or visualizer\"}";
     Serial.printf("function_call: set_mode %s -> %s\n", md.c_str(), modes::key());
+  } else if (name == "set_mic_sensitivity") {
+    String lv; jstr(args.c_str(), "level", lv, nullptr);
+    int pct = -1;
+    if (lv.length()) pct = audio::parseSensitivity(lv.c_str());
+    if (pct < 0) {
+      const char *p = findKey(args.c_str(), "level", nullptr);
+      if (!p) p = findKey(args.c_str(), "percent", nullptr);
+      if (p) {
+        if (*p == '"') pct = audio::parseSensitivity(p + 1);
+        else pct = (int)lroundf(atof(p) > 0.f && atof(p) <= 1.f ? atof(p) * 100.f : atof(p));
+      }
+    }
+    if (pct < 1 || pct > 100) {
+      out = "{\"ok\":false,\"error\":\"level must be low, medium, high, or 1 to 100\"}";
+    } else {
+      audio::setSensitivityPercent(pct);
+      out = "{\"ok\":true,\"level\":\""; out += audio::sensName();
+      out += "\",\"percent\":" + String((int)audio::sensitivity());
+      out += ",\"gain\":" + String(audio::micGain(), 2);
+      out += ",\"gate\":" + String((int)lroundf(audio::gateThreshold()));
+      out += ",\"vad_threshold\":" + String(audio::vadThreshold(), 2) + "}";
+    }
+    Serial.printf("function_call: set_mic_sensitivity %s -> %s/%u\n",
+                  lv.length() ? lv.c_str() : "?", audio::sensName(), (unsigned)audio::sensitivity());
   } else if (name == "set_offline_mode") {
     bool en = false; const char *pe = findKey(args.c_str(), "enabled", nullptr);
     if (pe) {
@@ -258,6 +282,9 @@ static bool sendSessionUpdate() {
   // not speak or barge in until we send response.create. xAI has ignored create_response in the
   // past, so a transcript without the wake word also cancels and drops any audio that starts.
   j += "\",\"turn_detection\":{\"type\":\"server_vad\"";
+  j += ",\"threshold\":"; j += String(audio::vadThreshold(), 2);
+  j += ",\"prefix_padding_ms\":"; j += String(audio::vadPrefixMs());
+  j += ",\"silence_duration_ms\":"; j += String(audio::vadSilenceMs());
   if (wakeRequired()) j += ",\"create_response\":false,\"interrupt_response\":false";
   j += "},\"reasoning\":{\"effort\":\"none\"},\"resumption\":{\"enabled\":true},"
        "\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\","
@@ -316,7 +343,12 @@ static bool sendSessionUpdate() {
        "\"description\":\"Turn portable offline mode on or off. enabled true gives a brief sign-off, closes the voice link, and switches the Wi-Fi radio off for battery life. enabled false turns the radio back on.\","
        "\"parameters\":{\"type\":\"object\",\"properties\":{"
        "\"enabled\":{\"type\":\"boolean\"}},"
-       "\"required\":[\"enabled\"]}}";
+       "\"required\":[\"enabled\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_mic_sensitivity\","
+       "\"description\":\"Set microphone sensitivity for the current room. Use low in a loud room, high on a quiet desk, or a percent from 1 to 100. Raise or lower maps to high or low. Saved across reboots.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"level\":{\"type\":\"string\",\"description\":\"low, medium, high, or a percent from 1 to 100\"}},"
+       "\"required\":[\"level\"]}}";
   if (servo::present()) {
     j += ",{\"type\":\"function\",\"name\":\"move_servo\","
          "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
@@ -329,7 +361,28 @@ static bool sendSessionUpdate() {
   }
   j += "]}";
   j += "}";
-  return ws.sendText(j.c_str(), j.length());
+  bool ok = ws.sendText(j.c_str(), j.length());
+  if (ok) audio::vadDirty = false;
+  return ok;
+}
+
+// Live VAD-only update after set_mic_sensitivity. Avoids resending the full persona and tool list.
+static bool sendVadUpdate() {
+  if (!wsOpen || !sessionReady) return false;
+  String j; j.reserve(220);
+  j += "{\"type\":\"session.update\",\"session\":{\"turn_detection\":{\"type\":\"server_vad\"";
+  j += ",\"threshold\":"; j += String(audio::vadThreshold(), 2);
+  j += ",\"prefix_padding_ms\":"; j += String(audio::vadPrefixMs());
+  j += ",\"silence_duration_ms\":"; j += String(audio::vadSilenceMs());
+  if (wakeRequired()) j += ",\"create_response\":false,\"interrupt_response\":false";
+  j += "}}}";
+  bool ok = ws.sendText(j.c_str(), j.length());
+  if (ok) {
+    audio::vadDirty = false;
+    Serial.printf("mic: live VAD threshold %.2f prefix %d ms silence %d ms\n",
+                  audio::vadThreshold(), audio::vadPrefixMs(), audio::vadSilenceMs());
+  }
+  return ok;
 }
 
 // ---------------- events ----------------
@@ -646,6 +699,7 @@ static void task(void *) {
     }
     if (fail) { wsDown("read/send error or server close"); nextTry = millis() + backoff; continue; }
     if (!ws.c.connected()) { wsDown("tcp dropped"); nextTry = millis() + backoff; continue; }
+    if (sessionReady && audio::vadDirty) sendVadUpdate();
     // ---- state upkeep ----
     uint32_t now = millis();
     if (state == VS_TALKING && !responseActive && !audio::playing && audio::play.used() == 0) {

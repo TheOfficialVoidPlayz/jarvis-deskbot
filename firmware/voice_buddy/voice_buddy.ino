@@ -559,10 +559,15 @@ void loop() {
     for (size_t i = 0; i < n; i += 3072) { mbedtls_base64_encode((unsigned char *)line, sizeof(line), &ol, p + i, min((size_t)3072, n - i)); line[ol] = 0; Serial.println(line); }
     Serial.println("DUMP_END"); Serial.setTxTimeoutMs(0); audio::dumpFrames = 0;
   }
+  static uint32_t lastMicLog = 0;
+  if (t - lastMicLog >= MIC_LOG_MS) {
+    lastMicLog = t;
+    audio::logMic("periodic");
+  }
   if (t - lastStatus >= 2000) {
     float sec = (t - fpsT0) / 1000.f; float fps = sec > 0 ? frames / sec : 0;
     Serial.printf("status: %s expr %s/%s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d mute %d touch %s es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
-                  "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | heap %u (min %u) psram %u\n",
+                  "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | sens %s/%u gain %.2f gate %.0f vad %.2f | heap %u (min %u) psram %u\n",
       VS_NAME[voice::state], hud::exprName(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : "hold"),
       fps, frames ? (unsigned)(accRender / frames) : 0, frames ? (unsigned)(accPush / frames) : 0,
       wifi_mgr::radioIsOff() ? "off" : (wifi_mgr::online() ? "up" : (wifi_mgr::portalActive() ? "ap" : "down")), wifi_mgr::online() ? WiFi.RSSI() : 0,
@@ -573,6 +578,7 @@ void loop() {
       audio::stPlayMinMs == 0xFFFFFFFF ? -1 : (int)audio::stPlayMinMs, (unsigned)voice::stDownGapMax, (unsigned)voice::stSendMaxMs,
       (unsigned)audio::stLoopMaxUs, (unsigned)audio::stWrMaxUs, (unsigned)audio::stI2sLate, (unsigned)audio::totI2sLate,
       audio::stMic, audio::stRef, audio::stOut, (float)audio::floorRms, audio::stChunks ? (unsigned)(audio::stPass * 100 / audio::stChunks) : 0, audio::stRefClip, audio::stUpDrop, (unsigned)audio::stAecUs, audio::chunk,
+      audio::sensName(), (unsigned)audio::sensitivity(), audio::micGain(), audio::gateThreshold(), audio::vadThreshold(),
       (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram());
     voice::stUp = voice::stDown = voice::stUpSkip = 0; audio::stMic = audio::stRef = audio::stOut = 0; audio::stRefClip = audio::stUnderrun = audio::stUpDrop = 0; audio::stPass = audio::stChunks = audio::stGate = 0;
     audio::stStarveMs = audio::stLoopMaxUs = audio::stWrMaxUs = audio::stI2sLate = 0; audio::stPlayMinMs = 0xFFFFFFFF; voice::stDownGapMax = voice::stSendMaxMs = 0;

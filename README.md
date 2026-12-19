@@ -26,7 +26,7 @@ When the PCA9685 and the two MG90S arrive, wire the driver to SDA 18 / SCL 16 an
 
 `REQUIRE_WAKE_WORD` in that same file defaults to `1`. Jarvis stays silent unless the utterance contains his name. Matching is case-insensitive and accepts common mishearings (`Jarvis`, `Jarvus`, `Jarvas`, `Jervis`, and a few close spellings such as `Jarvice`). Anything else produces no reply audio and no transcript turn; the face returns to idle, and the serial log prints `wake: ignored (no wake word)`. Serial `t`, `w`, and `m`, a servo or `ask_jarvis` tool follow-up, and a spoken ntfy `SAY:` reply still speak. Set `REQUIRE_WAKE_WORD` to `0` to answer every utterance.
 
-The voice session advertises xAI's built-in `web_search` and `x_search` tools, plus the on-device `ask_jarvis` function and the local tools in [Voice commands](#voice-commands). Public lookups stay on the deskbot. Anything that needs Logen's accounts, PC, calendar, email, files, finance, Discord, or GitHub goes to the main Jarvis assistant. Setup for that bridge is in [Transcript webhook, ask_jarvis, and ntfy](#transcript-webhook-ask_jarvis-and-ntfy). Tool follow-ups still speak when `REQUIRE_WAKE_WORD` is `1`.
+The voice session advertises xAI's built-in `web_search` and `x_search` tools, plus the on-device `ask_jarvis` function and the local tools in [Voice commands](#voice-commands). Mic gain, the local noise gate, and server VAD are covered in [Microphone, gate, and VAD](#microphone-gate-and-vad). Public lookups stay on the deskbot. Anything that needs Logen's accounts, PC, calendar, email, files, finance, Discord, or GitHub goes to the main Jarvis assistant. Setup for that bridge is in [Transcript webhook, ask_jarvis, and ntfy](#transcript-webhook-ask_jarvis-and-ntfy). Tool follow-ups still speak when `REQUIRE_WAKE_WORD` is `1`.
 
 ## Face
 
@@ -123,6 +123,7 @@ These local function tools sit in `session.update` next to `web_search`, `x_sear
 | `set_mode` | `face`, `clock`, `timer`, `visualizer` | Switches the round display. "Show the clock" / "Arc Reactor mode". |
 | `set_expression` | `happy`, `thinking`, `surprised`, `unimpressed`, `sleepy`, `idle` | Holds that HUD mood briefly, then returns to the state machine. |
 | `set_offline_mode` | `enabled` true/false | True: brief spoken sign-off, close the voice socket, `WIFI_OFF`. False: radio back on and auto-join a known network. |
+| `set_mic_sensitivity` | `low`, `medium`, `high`, or 1–100 | Sets mic gain, local noise gate, and live server-VAD threshold. Saved in NVS. "Lower / raise mic sensitivity" maps to low / high. |
 
 **ntfy** (the work-status feed). The stream starts when `NTFY_TOPIC_S` (or `ntfy_topic.h`) is non-empty. `ENABLE_NTFY` in `voice_buddy.ino` is no longer required for that. A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts a work state, an expression, or a spoken reply:
 
@@ -144,6 +145,20 @@ Preview frames of every expression, rendered by the firmware's own `hud.h`, are 
 g++ -O2 -std=c++17 -o /tmp/hud_preview tools/hud_preview.cpp -lm
 /tmp/hud_preview /tmp/hud_out
 ```
+
+## Microphone, gate, and VAD
+
+The Waveshare board captures with the ES7210 (MIC1 speech, MIC3 playback reference) and plays through the ES8311. Defaults live in `firmware/voice_buddy/config.h`.
+
+**Hardware.** MIC1/MIC2 PGA is `MIC_GAIN_DB` 37.5 dB (the ES7210 maximum; the BSP 24 dB setting left desk speech far too quiet). The ES7210 hardware high-pass is on. ADC digital volume is pinned at 0 dB so software gain and the limiter own the headroom. MIC3 stays at `REF_GAIN_DB` 24 dB for AEC.
+
+**Software path.** Each 16 kHz block is high-passed at about `MIC_HPF_HZ` 90 Hz (single-pole DC blocker) on both the mic and the AEC reference, then AEC, then `MIC_GAIN` (medium = 8×, about +18 dB) with a soft clip near −4 dBFS. An adaptive noise floor falls quickly and rises slowly, and it freezes while the gate is open so speech does not inflate it. The local gate opens at `max(MIC_GATE_THRESHOLD, MIC_GATE_FLOOR_X × floor)`, uses hysteresis, and holds for `MIC_GATE_HANG_MS` 300 ms so word tails are not chopped. Closed-gate audio is attenuated before it reaches xAI Realtime and the Arc Reactor visualizer, so steady room hum stays quiet. While Jarvis is speaking, the residual-echo barge-in gate still requires post-AEC RMS above `BARGE_MIN` and `BARGE_REF` of the playback reference, so the speaker does not re-trigger the mic.
+
+**Server VAD.** `session.update` sends `turn_detection.type = server_vad` with `threshold` 0.60, `prefix_padding_ms` 360 (so the start of "Jarvis" is kept), and `silence_duration_ms` 720 (so a natural pause does not end the sentence). Wake-word mode still sets `create_response` and `interrupt_response` false.
+
+**On the fly.** Say "Jarvis, lower mic sensitivity" or "raise mic sensitivity", or call `set_mic_sensitivity` with `low`, `medium`, `high`, or a percent from 1 to 100. That updates digital gain, the local gate, and a live `session.update` of the VAD threshold, and writes the percent to NVS namespace `jmic`. Medium is the boot default until a saved value exists. Serial at 115200 prints the active gain, adaptive floor, gate, and VAD threshold at boot, on every status line, and every `MIC_LOG_MS` (10 s).
+
+A normal speaking voice at about 1–3 ft should come through without shouting. In a loud room, lower the sensitivity; on a quiet desk, raise it.
 
 ## Hardware
 
@@ -180,7 +195,7 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree with both an old-style `secrets.h` (no `WIFI_SSID_2_S`) and a new-style file that defines the hotspot macros: 1,368,455 bytes, 43% of the 3 MB app partition, with 71,572 bytes of static RAM. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,375,159 bytes, 43% of the 3 MB app partition, with 71,620 bytes of static RAM. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
 
 ## Portable Wi-Fi and Offline Mode
 
