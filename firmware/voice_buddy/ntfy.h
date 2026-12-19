@@ -79,7 +79,7 @@ static void task(void *) {
   c.setCACert(NTFY_ROOT_CA);               // explicit anchors: ISRG Root X2 + X1 (chain ntfy.sh <- YE1 <- Root YE <- X2)
   c.setHandshakeTimeout(20);
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) { delay(2000); continue; }
+    if (WiFi.status() != WL_CONNECTED) { delay(2000); continue; }   // offline / radio-off: wait without spinning TLS
     uint32_t heapIn = heap_caps_get_free_size(MALLOC_CAP_INTERNAL), blkIn = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     uint32_t t0 = millis();
     if (!c.connect("ntfy.sh", 443)) {

@@ -11,6 +11,9 @@ with os.fdopen(fd, 'w') as f:
     f.write('#pragma once\n// GENERATED - DO NOT COMMIT - delete after flashing\n')
     f.write('#define WIFI_SSID_S "%s"\n' % c(os.environ['WIFI_SSID']))
     f.write('#define WIFI_PASS_S "%s"\n' % c(os.environ['WIFI_PASSWORD']))
+    if os.environ.get('WIFI_SSID_2'):
+        f.write('#define WIFI_SSID_2_S "%s"\n' % c(os.environ['WIFI_SSID_2']))
+        f.write('#define WIFI_PASS_2_S "%s"\n' % c(os.environ.get('WIFI_PASSWORD_2', '')))
     f.write('#define XAI_KEY_S "%s"\n' % c(os.environ['XAI_API_KEY']))
     f.write('#define SUMMARY_URL_S "%s"\n' % c(os.environ.get('SUMMARY_WEBHOOK_URL', '')))
     f.write('#define SUMMARY_KEY_S "%s"\n' % c(os.environ.get('SUMMARY_WEBHOOK_KEY', '')))

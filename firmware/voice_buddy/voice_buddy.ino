@@ -161,6 +161,7 @@ void setup() {
   }
   touch::begin();   // after the IMU probe, before the IMU task starts sharing Wire
   if (imuOk) xTaskCreatePinnedToCore(imuTask, "imu", 6144, nullptr, 3, nullptr, 0);
+  wifi_mgr::begin();  // NVS extra SSIDs + secrets.h networks; radio join happens on the voice task
   servo::begin();     // optional: one short probe of SDA18/SCL16. No task and no servo tool unless a PCA9685 answers
   if (aok) xTaskCreatePinnedToCore(audio::task, "audio", 8192, nullptr, 6, nullptr, 0);
   else { strlcpy(voice::errMsg, "audio init", sizeof(voice::errMsg)); voice::setState(VS_ERROR); }
@@ -302,14 +303,22 @@ static void fillModeSnap(modes::Snap &in, uint32_t t, const touch::Snap &tp) {
     in.hour = tmv.tm_hour; in.minute = tmv.tm_min; in.sec = tmv.tm_sec;
     in.mday = tmv.tm_mday; in.mon = tmv.tm_mon + 1; in.year = tmv.tm_year + 1900; in.wday = tmv.tm_wday;
   }
-  in.wifi = WiFi.status() == WL_CONNECTED;
+  in.uptimeSec = t / 1000;
+  in.wifi = wifi_mgr::online();
   in.rssi = in.wifi ? WiFi.RSSI() : 0;
+  in.radioOff = wifi_mgr::radioIsOff();
+  in.setupAp = wifi_mgr::portalActive();
+  in.offline = in.radioOff || wifi_mgr::inAutoOffline() || (!in.wifi && wifi_mgr::bootFinished());
+  if (!in.timeOk) {
+    in.hour = (int)((in.uptimeSec / 3600) % 24);
+    in.minute = (int)((in.uptimeSec / 60) % 60);
+    in.sec = (int)(in.uptimeSec % 60);
+  }
   in.wakeWord = REQUIRE_WAKE_WORD != 0;
   in.ntfy = work::streamUp;
   in.session = voice::wsOpen && voice::sessionReady;
   in.muted = audio::micMuted;
   in.night = idle::nightOn();
-  in.uptimeSec = t / 1000;
   in.mic = audio::micLevel;
   in.play = audio::level;
   for (int i = 0; i < 4; i++) in.band[i] = audio::band[i];
@@ -401,29 +410,57 @@ void loop() {
   }
   if (touch::takeDouble()) {
     idle::poke(t);
-    if (modes::face()) {
+    if (wifi_mgr::portalActive()) {
+      wifi_mgr::requestPortalCancel(); modes::invalidate();
+      Serial.println("touch: double-tap cancels setup AP");
+    } else if (modes::face()) {
       theme::cycle(); hud::invalidate(); modes::showTitle(t);
       Serial.printf("touch: double-tap theme %s\n", theme::name());
     } else if (modes::id() == modes::TIMER) {
       timer::reset(); modes::invalidate();
       Serial.println("touch: double-tap timer reset");
+    } else if (modes::id() == modes::CLOCK) {
+      wifi_mgr::toggleManualOffline(); modes::invalidate();
+      Serial.println("touch: double-tap clock, toggle manual offline");
     }
   }
   if (touch::takeTap()) {
     idle::poke(t);
-    if (modes::id() == modes::TIMER) {
+    if (wifi_mgr::portalActive()) {
+      wifi_mgr::requestPortalCancel(); modes::invalidate();
+      Serial.println("touch: tap cancels setup AP");
+    } else if (modes::id() == modes::TIMER) {
       timer::toggle(t); modes::invalidate();
       Serial.println("touch: tap timer toggle");
     } else {
       voice::touchTapReq = true; hud::poke(hud::EX_HAPPY, 700, t);
     }
   }
-  if (touch::takeLong()) {
-    userMute = !userMute;
-    audio::micMuted = userMute || down;
+  if (touch::takeClockLong()) {
     idle::poke(t);
-    Serial.printf("touch: long-press, mic %s\n", audio::micMuted ? "muted" : "live");
-    if (!audio::micMuted) hud::poke(hud::EX_HAPPY, 600, t);
+    if (modes::id() == modes::CLOCK && !wifi_mgr::portalActive()) {
+      wifi_mgr::requestPortal();
+      modes::invalidate();
+      Serial.println("touch: clock long-press, starting Jarvis-Setup AP");
+    }
+  }
+  if (touch::takeLong()) {
+    if (modes::id() == modes::CLOCK || wifi_mgr::portalActive()) {
+      // Clock uses the 1.5 s hold for Wi-Fi setup; do not mute on the 1 s mark.
+    } else {
+      userMute = !userMute;
+      audio::micMuted = userMute || down;
+      idle::poke(t);
+      Serial.printf("touch: long-press, mic %s\n", audio::micMuted ? "muted" : "live");
+      if (!audio::micMuted) hud::poke(hud::EX_HAPPY, 600, t);
+    }
+  }
+  {
+    uint8_t ev = wifi_mgr::takeEvent();
+    if (ev == wifi_mgr::EV_OFFLINE) { modes::showToast("OFFLINE", t); voice::panelDirty = true; }
+    else if (ev == wifi_mgr::EV_ONLINE) { modes::showToast("ONLINE", t); voice::panelDirty = true; }
+    else if (ev == wifi_mgr::EV_RADIO_OFF) { modes::showToast("RADIO OFF", t); voice::panelDirty = true; }
+    else if (ev == wifi_mgr::EV_SETUP) { modes::showToast("SETUP AP", t); modes::setId(modes::CLOCK, t); voice::panelDirty = true; }
   }
   applyPanel(t);
   uint32_t tr0 = micros();
@@ -456,6 +493,7 @@ void loop() {
       for (int i = 0; i < nrect; i++) pushRegion(rects[i].x, rects[i].y, rects[i].w, rects[i].h, wantDot);
       if (modes::titleVisible(t)) pushRegion(140, 32, 186, 28, wantDot);
       if (timer::active()) pushRegion(80, 388, 306, 24, wantDot);
+      if (modes::toastVisible(t)) pushRegion(120, 64, 226, 28, wantDot);
     }
   }
   uint32_t tp1 = micros();
@@ -527,7 +565,7 @@ void loop() {
                   "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | heap %u (min %u) psram %u\n",
       VS_NAME[voice::state], hud::exprName(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : "hold"),
       fps, frames ? (unsigned)(accRender / frames) : 0, frames ? (unsigned)(accPush / frames) : 0,
-      WiFi.status() == WL_CONNECTED ? "up" : "down", WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
+      wifi_mgr::radioIsOff() ? "off" : (wifi_mgr::online() ? "up" : (wifi_mgr::portalActive() ? "ap" : "down")), wifi_mgr::online() ? WiFi.RSSI() : 0,
       voice::wsOpen ? "open" : "closed", voice::sessionReady ? "ready" : "-",
       (unsigned)voice::reconnects, (unsigned)voice::connectedSec(), (unsigned)audio::wakes, audio::stChunks ? (unsigned)(audio::stGate * 100 / audio::stChunks) : 0, (int)dotShown, (int)audio::micMuted, !touch::ready() ? "off" : (tp.down ? "down" : "up"), audio::codecAttempt ? (audio::codecAttempt == 1 ? "ok@1" : audio::codecAttempt == 2 ? "ok@2" : audio::codecAttempt == 3 ? "ok@3" : audio::codecAttempt == 4 ? "ok@4" : "ok@5") : "FAIL", work::streamUp ? "up" : "down", (unsigned)work::rxMsgs, (unsigned)work::reconnects,
       voice::stUp / 1024.f / sec, (unsigned)voice::stUpSkip, voice::stDown / 1024.f / sec, (unsigned)(audio::play.used() / 32),

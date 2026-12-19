@@ -24,6 +24,7 @@ static constexpr int SCREEN = 466;
 static constexpr int CX = 233;
 static constexpr int CY = 233;
 static constexpr uint32_t LONG_MS = 1000;
+static constexpr uint32_t CLOCK_LONG_MS = 1500;   // Clock dial: hold to open Jarvis-Setup
 static constexpr uint32_t TAP_MIN_MS = 40;
 static constexpr int SLOP2 = 28 * 28;          // past this, a press is a drag
 static constexpr int SWIPE_DX = 78;            // horizontal travel that counts as a mode swipe
@@ -38,7 +39,7 @@ static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 static bool finger = false;
 static int16_t px = CX, py = CY;
 static float gx = 0, gy = 0;
-static uint8_t taps = 0, longs = 0, doubles = 0;
+static uint8_t taps = 0, longs = 0, doubles = 0, clockLongs = 0;
 static int8_t swipe = 0;                       // -1 left, +1 right, 0 none
 static bool pendingTap = false;
 static uint32_t pendingTapAt = 0;
@@ -103,6 +104,14 @@ static bool takeLong() {
   return hit;
 }
 
+static bool takeClockLong() {
+  bool hit = false;
+  portENTER_CRITICAL(&mux);
+  if (clockLongs) { clockLongs--; hit = true; }
+  portEXIT_CRITICAL(&mux);
+  return hit;
+}
+
 static bool takeDouble() {
   bool hit = false;
   portENTER_CRITICAL(&mux);
@@ -142,7 +151,7 @@ static void poll() {
   uint8_t n = drv.getPoint(x, y, 1);
   uint32_t now = millis();
   flushPendingTap(now);
-  static bool down = false, moved = false, longFired = false;
+  static bool down = false, moved = false, longFired = false, clockLongFired = false;
   static uint8_t gaps = 0;
   static int x0 = 0, lastX = CX, lastY = CY;
   static int y0 = 0;
@@ -152,7 +161,7 @@ static void poll() {
     int sx = clampScreen(x[0]), sy = clampScreen(y[0]);
     gaps = 0;
     if (!down) {
-      down = true; moved = false; longFired = false;
+      down = true; moved = false; longFired = false; clockLongFired = false;
       x0 = lastX = sx; y0 = lastY = sy; t0 = now;
     } else {
       int dx = sx - x0, dy = sy - y0;
@@ -161,6 +170,10 @@ static void poll() {
       if (!moved && !longFired && now - t0 >= LONG_MS) {
         longFired = true;
         portENTER_CRITICAL(&mux); if (longs < 8) longs++; portEXIT_CRITICAL(&mux);
+      }
+      if (!moved && !clockLongFired && now - t0 >= CLOCK_LONG_MS) {
+        clockLongFired = true;
+        portENTER_CRITICAL(&mux); if (clockLongs < 8) clockLongs++; portEXIT_CRITICAL(&mux);
       }
     }
     publish(true, lastX, lastY);
@@ -177,7 +190,7 @@ static void poll() {
     swipe = (dx < 0) ? -1 : 1;
     pendingTap = false;
     portEXIT_CRITICAL(&mux);
-  } else if (!moved && !longFired && held >= TAP_MIN_MS && held < LONG_MS) {
+  } else if (!moved && !longFired && !clockLongFired && held >= TAP_MIN_MS && held < LONG_MS) {
     portENTER_CRITICAL(&mux);
     if (pendingTap && now - pendingTapAt < DOUBLE_MS) {
       pendingTap = false;
