@@ -21,6 +21,8 @@ static Id current = FACE;
 static uint32_t titleUntil = 0;
 static bool fullNeed = true;
 static uint32_t lastSig = 0;
+static char toast[28] = "";
+static uint32_t toastUntil = 0;
 
 static inline float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 
@@ -33,6 +35,13 @@ static void invalidate() { fullNeed = true; }
 
 static void showTitle(uint32_t now) { titleUntil = now + 1600; }
 static bool titleVisible(uint32_t now) { return titleUntil && (int32_t)(now - titleUntil) < 0; }
+static void showToast(const char *txt, uint32_t now) {
+  if (!txt) return;
+  strlcpy(toast, txt, sizeof(toast));
+  toastUntil = now + 2400;
+  fullNeed = true;
+}
+static bool toastVisible(uint32_t now) { return toastUntil && toast[0] && (int32_t)(now - toastUntil) < 0; }
 
 static bool setId(Id n, uint32_t now) {
   if (n >= COUNT) return false;
@@ -193,6 +202,7 @@ struct Snap {
   int hour, minute, sec, mday, mon, year, wday;
   int rssi;
   bool wifi, wakeWord, ntfy, session, muted, night;
+  bool offline, radioOff, setupAp;
   uint32_t uptimeSec;
   float mic, play, band[4];
 };
@@ -214,7 +224,7 @@ static void paintTitle(uint32_t now, uint16_t fg) {
 
 static void paintClock(const Snap &in, uint16_t acc, uint16_t dimc, uint16_t eye) {
   paintChrome(acc, dimc);
-  float secA = in.timeOk ? (in.sec / 60.f) * 360.f : fmodf(in.now * 0.006f, 360.f);
+  float secA = (in.sec / 60.f) * 360.f;
   drawArc(188, 7.5f, -90.f, 359.5f, dimc);
   if (secA > 0.8f) drawArc(188, 7.5f, -90.f, secA, acc);
   float rssiN = 0.f;
@@ -226,32 +236,42 @@ static void paintClock(const Snap &in, uint16_t acc, uint16_t dimc, uint16_t eye
   if (rssiN > 0.02f) drawArc(168, 4.0f, 140.f, 80.f * rssiN, eye);
 
   char tbuf[12], dbuf[24], ubuf[20];
+  uint32_t up = in.uptimeSec;
   if (in.timeOk) snprintf(tbuf, sizeof(tbuf), "%02d:%02d", in.hour, in.minute);
-  else snprintf(tbuf, sizeof(tbuf), "--:--");
+  else snprintf(tbuf, sizeof(tbuf), "%02lu:%02lu",
+                (unsigned long)((up / 3600) % 24), (unsigned long)((up / 60) % 60));
   drawTextCenter(168, tbuf, eye, 4);
 
   if (in.timeOk) {
     int wd = in.wday; if (wd < 0 || wd > 6) wd = 0;
     int mo = in.mon; if (mo < 1 || mo > 12) mo = 1;
     snprintf(dbuf, sizeof(dbuf), "%s  %02d %s %d", WDAY[wd], in.mday, MON[mo - 1], in.year);
-  } else snprintf(dbuf, sizeof(dbuf), "SYNCING CLOCK");
+  } else snprintf(dbuf, sizeof(dbuf), "UPTIME CLOCK");
   drawTextCenter(252, dbuf, acc, 1);
 
-  uint32_t up = in.uptimeSec;
   snprintf(ubuf, sizeof(ubuf), "UP %02lu:%02lu:%02lu",
            (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60), (unsigned long)(up % 60));
   drawTextCenter(278, ubuf, dimc, 1);
+
+  if (in.setupAp) {
+    drawTextCenter(312, "SETUP AP: Jarvis-Setup", eye, 1);
+    drawTextCenter(336, "192.168.4.1", acc, 1);
+    drawTextCenter(368, "TAP TO CANCEL", dimc, 1);
+    return;
+  }
 
   // status dots: wake-word, ntfy, session
   const char *labs[3] = { "WAKE", "NTFY", "LINK" };
   bool on[3] = { in.wakeWord, in.ntfy, in.session };
   for (int i = 0; i < 3; i++) {
-    int x = 163 + i * 70, y = 330;
+    int x = 163 + i * 70, y = 322;
     fillDisc((float)x, (float)y, 6.f, on[i] ? acc : dimc);
     drawText(x - textWidth(labs[i], 1) / 2, y + 12, labs[i], on[i] ? eye : dimc, 1);
   }
-  if (in.muted) drawTextCenter(372, "MIC MUTED", theme::accent(1.f, 0.9f), 1);
-  else if (in.night) drawTextCenter(372, "NIGHT MODE", dimc, 1);
+  if (in.radioOff) drawTextCenter(368, "OFFLINE - RADIO OFF", theme::accent(1.f, 0.95f), 1);
+  else if (in.offline) drawTextCenter(368, "OFFLINE", theme::accent(1.f, 0.95f), 1);
+  else if (in.muted) drawTextCenter(368, "MIC MUTED", theme::accent(1.f, 0.9f), 1);
+  else if (in.night) drawTextCenter(368, "NIGHT MODE", dimc, 1);
 }
 
 static void paintTimer(const Snap &in, uint16_t acc, uint16_t dimc, uint16_t eye) {
@@ -316,6 +336,7 @@ static void paint(uint16_t *fb, const Snap &in) {
   else if (current == TIMER) paintTimer(in, acc, dimc, eye);
   else if (current == VIS) paintVis(in, acc, dimc, eye);
   paintTitle(in.now, eye);
+  if (toastVisible(in.now) && current != FACE) pill(233, 78, toast, eye, theme::rgb565(8, 16, 22));
 }
 
 // Face-mode overlays: mode pill, mini countdown. Writes into a window of the HUD scratch.
@@ -382,6 +403,36 @@ static void overlayWindow(uint16_t *b, int w, int h, int ox, int oy, uint32_t no
       }
     }
   }
+  if (toastVisible(now)) {
+    const char *txt = toast;
+    int tw = textWidth(txt, 1);
+    int cx = 233, cy = 78;
+    int x0 = cx - (tw + 22) / 2, y0 = cy - 12;
+    for (int y = y0; y < y0 + 24; y++) for (int x = x0; x < x0 + tw + 22; x++) {
+      if (x < ox || y < oy || x >= ox + w || y >= oy + h) continue;
+      b[(y - oy) * w + (x - ox)] = theme::rgb565(8, 16, 22);
+    }
+    int pen = 0, tx = cx - tw / 2, ty = cy - NF_H / 2;
+    for (const unsigned char *p = (const unsigned char *)txt; *p; p++) {
+      unsigned char ch = *p; if (ch < 32 || ch > 126) ch = '?';
+      const NFGlyph &g = NF_GLYPH[ch - 32];
+      int gx = tx + (pen + 8) / 16 + g.xo; pen += g.adv16;
+      int bpr = (g.w + 1) / 2; const uint8_t *d = NF_DATA + g.off;
+      for (int r = 0; r < NF_H; r++) for (int c = 0; c < g.w; c++) {
+        uint8_t bb = d[r * bpr + c / 2], a = (c & 1) ? (bb & 15) : (bb >> 4);
+        int x = gx + c, y = ty + r;
+        if (!a || x < ox || y < oy || x >= ox + w || y >= oy + h) continue;
+        uint16_t *px = b + (y - oy) * w + (x - ox);
+        if (a >= 15) *px = fg;
+        else {
+          uint16_t src = *px;
+          int br = (src >> 11) << 3, bg = ((src >> 5) & 63) << 2, bb2 = (src & 31) << 3;
+          int cr = (fg >> 11) << 3, cg = ((fg >> 5) & 63) << 2, cb = (fg & 31) << 3;
+          *px = theme::rgb565(br + (cr - br) * a / 15, bg + (cg - bg) * a / 15, bb2 + (cb - bb2) * a / 15);
+        }
+      }
+    }
+  }
 }
 
 static uint32_t signature(const Snap &in) {
@@ -390,6 +441,8 @@ static uint32_t signature(const Snap &in) {
   s = s * 33u + timer::remainSec(in.now) + (uint32_t)timer::state() * 91u;
   s = s * 33u + (uint32_t)(in.band[0] * 20) + (uint32_t)(in.mic * 20) + (uint32_t)(in.play * 20);
   s = s * 33u + (in.wifi ? 1 : 0) + (in.session ? 2 : 0) + (in.ntfy ? 4 : 0) + (in.muted ? 8 : 0);
+  s = s * 33u + (in.offline ? 1 : 0) + (in.radioOff ? 2 : 0) + (in.setupAp ? 4 : 0);
+  s = s * 33u + (toastVisible(in.now) ? 1u : 0u);
   return s;
 }
 
@@ -398,7 +451,7 @@ static bool dirty(const Snap &in) {
   if (fullNeed || sig != lastSig) { lastSig = sig; return true; }
   if (current == VIS) return true;          // visualizer is live
   if (current == TIMER && timer::running()) return (in.now % 80) < 20;
-  if (titleVisible(in.now)) return true;
+  if (titleVisible(in.now) || toastVisible(in.now)) return true;
   return false;
 }
 

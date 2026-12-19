@@ -15,7 +15,7 @@ Upstream ships no generator; `gen_persona.py` reproduces the same one-literal-pe
 The Waveshare board is enough. Servos and the PCA9685 are not required, and the firmware does not wait on them.
 
 1. Power the board from USB-C, or from the LiPo if it is already in the case. The display, microphones, and speaker are on the board.
-2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored.
+2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored. Optional `WIFI_SSID_2_S` / `WIFI_PASS_2_S` add a phone hotspot; see [Portable Wi-Fi and Offline Mode](#portable-wi-fi-and-offline-mode).
 3. Compile and flash `firmware/voice_buddy` with the command in [Setup and flash](#setup-and-flash).
 
 On boot the serial log says `servo: SDA18/SCL16 idle - no PCA9685 wired, face and voice only` (or `no PCA9685 on SDA18/SCL16` if the pins answer quickly). Jarvis speaks as `leo`. The HUD follows listening, thinking, and talking. The voice session does not advertise a servo tool, and the persona tells him the motors are not fitted, so he will not offer to nod or wiggle.
@@ -73,7 +73,7 @@ Swipe left or right on the glass to cycle four Stark-HUD modes. A short title pi
 | Mode | Voice name | What it shows |
 | --- | --- | --- |
 | Jarvis Face & HUD | `face` | Animated eyes, Arc-Reactor rings, drag eye-tracking. Default. |
-| Stark Clock & System Dial | `clock` | NTP time in `America/Chicago` (`CST6CDT,M3.2.0,M11.1.0`), radial seconds arc, date, Wi-Fi RSSI arc, wake-word / ntfy / session dots, uptime. |
+| Stark Clock & System Dial | `clock` | NTP time in `America/Chicago` (`CST6CDT,M3.2.0,M11.1.0`) when online, otherwise an uptime clock. Radial seconds arc, date, Wi-Fi RSSI arc, wake-word / ntfy / session dots, uptime, and `OFFLINE` / `OFFLINE - RADIO OFF` when the radio is down. |
 | Countdown / Pomodoro | `timer` | Glowing circular progress, `MM:SS`, and the timer label. |
 | Arc Reactor visualizer | `visualizer` | Sound-reactive radial ring driven by live mic and playback band energy. |
 
@@ -90,8 +90,10 @@ The glass is a CST9217 on the board I2C bus (SDA 15, SCL 14, address `0x5A`, res
 | Short tap (Timer) | Start or pause a 25:00 Pomodoro if no timer is set; otherwise pause or resume the live countdown. |
 | Double-tap (Face) | Cycle the HUD colour theme. |
 | Double-tap (Timer) | Reset the countdown. |
+| Double-tap (Clock) | Toggle Manual Offline Mode (`OFFLINE - RADIO OFF` with `WiFi.mode(WIFI_OFF)` ↔ `ONLINE / AUTO-WIFI`). |
 | Horizontal swipe left / right | Next / previous screen mode. |
-| Long-press (about one second) | Mute or unmute the microphone. While muted, uplink audio stops, the listening dot goes out, and the face stays unimpressed until the next long-press. |
+| Long-press (about one second) | Mute or unmute the microphone, except on the Clock dial. While muted, uplink audio stops, the listening dot goes out, and the face stays unimpressed until the next long-press. |
+| Long-press about 1.5 s (Clock) | Start the `Jarvis-Setup` captive portal. The dial shows `SETUP AP: Jarvis-Setup / 192.168.4.1`. Tap to cancel. |
 
 ## IMU gestures
 
@@ -120,6 +122,7 @@ These local function tools sit in `session.update` next to `web_search`, `x_sear
 | `set_volume` | `percent` 0–100 | Sets ES8311 speaker volume on the fly. |
 | `set_mode` | `face`, `clock`, `timer`, `visualizer` | Switches the round display. "Show the clock" / "Arc Reactor mode". |
 | `set_expression` | `happy`, `thinking`, `surprised`, `unimpressed`, `sleepy`, `idle` | Holds that HUD mood briefly, then returns to the state machine. |
+| `set_offline_mode` | `enabled` true/false | True: brief spoken sign-off, close the voice socket, `WIFI_OFF`. False: radio back on and auto-join a known network. |
 
 **ntfy** (the work-status feed). The stream starts when `NTFY_TOPIC_S` (or `ntfy_topic.h`) is non-empty. `ENABLE_NTFY` in `voice_buddy.ino` is no longer required for that. A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts a work state, an expression, or a spoken reply:
 
@@ -166,7 +169,7 @@ Prices and shop links move; the [upstream BOM](https://github.com/summer-exe/des
 Tested upstream with arduino-cli 1.5.1 and the esp32 core 3.3.10.
 
 1. Install the libraries from Waveshare's [ESP32-S3-Touch-AMOLED-1.75 examples](https://www.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.75) (`examples/arduino/libraries`). `voice_buddy` needs `GFX_Library_for_Arduino` and `SensorLib`.
-2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored. Never commit it. You can also generate it with `python3 gen_secrets.py` from `WIFI_SSID`, `WIFI_PASSWORD`, and `XAI_API_KEY` (optional `SUMMARY_WEBHOOK_URL`, `SUMMARY_WEBHOOK_KEY`, `NTFY_TOPIC`). For live main-Jarvis commands, set `SUMMARY_URL_S` and `SUMMARY_KEY_S`. For spoken replies on the deskbot, also set `NTFY_TOPIC_S`.
+2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored. Never commit it. You can also generate it with `python3 gen_secrets.py` from `WIFI_SSID`, `WIFI_PASSWORD`, and `XAI_API_KEY` (optional `WIFI_SSID_2`, `WIFI_PASSWORD_2`, `SUMMARY_WEBHOOK_URL`, `SUMMARY_WEBHOOK_KEY`, `NTFY_TOPIC`). For live main-Jarvis commands, set `SUMMARY_URL_S` and `SUMMARY_KEY_S`. For spoken replies on the deskbot, also set `NTFY_TOPIC_S`. Existing `secrets.h` files that only define `WIFI_SSID_S` and `WIFI_PASS_S` still compile.
 3. Compile and upload:
 
 ```bash
@@ -177,7 +180,17 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,316,067 bytes, 41% of the 3 MB app partition, with 70,004 bytes of static RAM. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree with both an old-style `secrets.h` (no `WIFI_SSID_2_S`) and a new-style file that defines the hotspot macros: 1,368,455 bytes, 43% of the 3 MB app partition, with 71,572 bytes of static RAM. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+
+## Portable Wi-Fi and Offline Mode
+
+On boot, and again if the link drops, the deskbot scans nearby 2.4 GHz networks and joins the strongest known SSID. Known networks are home Wi-Fi (`WIFI_SSID_S`), the optional hotspot (`WIFI_SSID_2_S`), and up to two extra SSIDs saved in NVS. The boot join is bounded to about 12 seconds so the face and local modes stay alive.
+
+**Phone hotspot without reflashing.** Hold the Clock dial for about 1.5 seconds. The panel shows `SETUP AP: Jarvis-Setup / 192.168.4.1`. Join the open `Jarvis-Setup` network on your phone; the captive page (or `http://192.168.4.1`) lists nearby SSIDs and lets you type a hotspot name and password. Save writes that network into NVS and connects immediately. Tap the dial to cancel.
+
+**Auto-Offline.** If no known network is in range, the deskbot does not hang or spin WebSocket reconnects. The Clock dial shows `OFFLINE`, and Face mode flashes a short `OFFLINE` / `ONLINE` pill when the link changes. Local features keep running: Jarvis Face and HUD, touch eye-tracking, theme double-tap, swipeable Clock, Pomodoro / countdown and chime, mic-reactive Arc Reactor visualizer, IMU shake and face-down privacy, and local servo gestures. Every 60 seconds a background check looks for a known network again, so turning on a phone hotspot or walking back home brings NTP, ntfy, and xAI Realtime Voice back without a reboot.
+
+**Manual Offline.** Double-tap the Clock dial to switch `OFFLINE - RADIO OFF` (`WiFi.mode(WIFI_OFF)`) for LiPo battery life, and double-tap again to restore auto Wi-Fi. Saying "Jarvis, go into offline mode" calls `set_offline_mode(true)`: Jarvis gives a short sign-off, closes the socket, and turns the radio off.
 
 ## Transcript webhook, ask_jarvis, and ntfy
 
@@ -226,7 +239,7 @@ The main Jarvis assistant can publish on that topic while it works, and the desk
 
 | Path | Contents |
 | --- | --- |
-| `firmware/voice_buddy` | Full firmware: face, modes, Grok Voice, servos, optional webhook and ntfy |
+| `firmware/voice_buddy` | Full firmware: face, modes, Grok Voice, servos, Wi-Fi failover / offline, optional webhook and ntfy |
 | `firmware/face_loop` | HUD face only. Boots into `expr demo` |
 | `firmware/servo_snippet` | PCA9685 helper and the `move_servo` tool definition |
 | `firmware/ble_rssi_test` | Bluetooth RSSI test between two boards |

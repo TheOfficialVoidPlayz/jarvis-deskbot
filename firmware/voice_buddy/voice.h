@@ -16,6 +16,7 @@
 #include "theme.h"
 #include "idle.h"
 #include "modes.h"
+#include "wifi_mgr.h"
 
 // 1: every spoken turn must contain "Jarvis" (see voice_buddy.ino). 0: answer every VAD turn.
 #ifndef REQUIRE_WAKE_WORD
@@ -66,6 +67,8 @@ static uint8_t savedMode = 0;
 static int savedVol = SPK_VOLUME;
 static char timerSay[96] = "";
 static volatile bool timerSayWait = false;
+static volatile bool offlineAfterSpeech = false;
+static uint32_t offlineSpeechAt = 0;
 static void onFunctionCall(const String &name, const String &callId, const String &args) {
   String out;
   if (name == "move_servo") {
@@ -141,6 +144,20 @@ static void onFunctionCall(const String &name, const String &callId, const Strin
       out = "{\"ok\":true,\"mode\":\""; out += modes::key(); out += "\"}";
     } else out = "{\"ok\":false,\"error\":\"mode must be face, clock, timer, or visualizer\"}";
     Serial.printf("function_call: set_mode %s -> %s\n", md.c_str(), modes::key());
+  } else if (name == "set_offline_mode") {
+    bool en = false; const char *pe = findKey(args.c_str(), "enabled", nullptr);
+    if (pe) {
+      if (!strncmp(pe, "true", 4) || *pe == '1') en = true;
+      else if (*pe == '"') en = (pe[1] == 't' || pe[1] == '1' || pe[1] == 'T');
+    }
+    if (en) {
+      offlineAfterSpeech = true; offlineSpeechAt = millis();
+      out = "{\"ok\":true,\"offline\":true,\"note\":\"Give a brief spoken sign-off. The radio then switches off.\"}";
+    } else {
+      wifi_mgr::requestManualOffline(false);
+      out = "{\"ok\":true,\"offline\":false}";
+    }
+    Serial.printf("function_call: set_offline_mode %d\n", (int)en);
   } else if (name == "set_expression") {
     String md; jstr(args.c_str(), "mood", md, nullptr);
     if (!md.length()) jstr(args.c_str(), "expression", md, nullptr);
@@ -294,7 +311,12 @@ static bool sendSessionUpdate() {
        "\"description\":\"Show a HUD facial expression on cue.\","
        "\"parameters\":{\"type\":\"object\",\"properties\":{"
        "\"mood\":{\"type\":\"string\",\"enum\":[\"happy\",\"thinking\",\"surprised\",\"unimpressed\",\"sleepy\",\"idle\"]}},"
-       "\"required\":[\"mood\"]}}";
+       "\"required\":[\"mood\"]}},"
+       "{\"type\":\"function\",\"name\":\"set_offline_mode\","
+       "\"description\":\"Turn portable offline mode on or off. enabled true gives a brief sign-off, closes the voice link, and switches the Wi-Fi radio off for battery life. enabled false turns the radio back on.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"enabled\":{\"type\":\"boolean\"}},"
+       "\"required\":[\"enabled\"]}}";
   if (servo::present()) {
     j += ",{\"type\":\"function\",\"name\":\"move_servo\","
          "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
@@ -520,16 +542,7 @@ static bool pollFrame() {
 }
 
 static void wifiUp() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  setState(VS_CONNECTING);
-  WiFi.mode(WIFI_STA); WiFi.setSleep(false); WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID_S, WIFI_PASS_S);
-  Serial.println("wifi: connecting (SSID not logged)");
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(100);
-  if (WiFi.status() == WL_CONNECTED) { static bool ntp = false; if (!ntp) { configTzTime("CST6CDT,M3.2.0,M11.1.0", "pool.ntp.org", "time.google.com"); ntp = true; } }
-  if (WiFi.status() == WL_CONNECTED) Serial.printf("wifi: connected ip=%s rssi=%d dBm ch=%d\n", WiFi.localIP().toString().c_str(), (int)WiFi.RSSI(), (int)WiFi.channel());
-  else { Serial.printf("wifi: failed (status %d)\n", WiFi.status()); strlcpy(errMsg, "no wifi", sizeof(errMsg)); setState(VS_ERROR); }
+  wifi_mgr::service();
 }
 
 static void wsDown(const char *why);
@@ -569,9 +582,28 @@ static void task(void *) {
   msg = (uint8_t *)heap_caps_malloc(msgCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   uint8_t *ub = (uint8_t *)heap_caps_malloc(UPLINK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   uint32_t backoff = 1000, nextTry = 0; bool want = true;   // connect once at boot
+  wifi_mgr::bootConnect();
+  if (!wifi_mgr::online() && state != VS_ERROR) setState(VS_IDLE);
   for (;;) {
     wifiUp();
-    if (WiFi.status() != WL_CONNECTED) { delay(5000); continue; }
+    if (offlineAfterSpeech && ((!wsOpen && millis() - offlineSpeechAt > 400) ||
+        (wsOpen && sessionReady && !responseActive && !pendingFnCount &&
+         !audio::playing && audio::play.used() == 0 &&
+         (state == VS_IDLE || state == VS_DONE || millis() - offlineSpeechAt > 8000)))) {
+      offlineAfterSpeech = false;
+      if (wsOpen) wsDown("manual offline sign-off");
+      wifi_mgr::requestManualOffline(true);
+      want = false;
+      setState(VS_IDLE);
+      delay(20); continue;
+    }
+    if (wifi_mgr::portalActive() || wifi_mgr::radioIsOff() || !wifi_mgr::online()) {
+      if (wsOpen) wsDown(wifi_mgr::radioIsOff() ? "radio off" : "wifi offline");
+      if (timerSayWait) timerSayWait = false;   // chime already played locally
+      if (state != VS_ERROR && state != VS_IDLE && state != VS_BOOT) setState(VS_IDLE);
+      delay(wifi_mgr::portalActive() ? 2 : 20);
+      continue;
+    }
     if (audio::micMuted) { size_t u = audio::up.used(); if (u) audio::up.skip(u & ~1u); }
     if (touchTapReq) {
       touchTapReq = false; lastActivity = millis();
