@@ -5,6 +5,9 @@
 #if __has_include("ntfy_topic.h")
 #include "ntfy_topic.h"
 #endif
+#ifndef NTFY_TOPIC_S
+#define NTFY_TOPIC_S ""
+#endif
 #ifndef NTFY_TOPIC
 #define NTFY_TOPIC NTFY_TOPIC_S
 #endif

@@ -35,6 +35,9 @@
 #include "idle.h"
 #include "gestures.h"
 #include "modes.h"
+#include "keys.h"
+#include "govee.h"
+#include "music.h"
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);   // render + overlays + long status printf exceeded the default 8 KB
 
 // ---- IMU -> screen axis mapping (unchanged from face_loop) ----
@@ -161,7 +164,10 @@ void setup() {
   }
   touch::begin();   // after the IMU probe, before the IMU task starts sharing Wire
   if (imuOk) xTaskCreatePinnedToCore(imuTask, "imu", 6144, nullptr, 3, nullptr, 0);
+  keys::begin();      // NVS Govee / bridge overrides, falling back to secrets.h
   wifi_mgr::begin();  // NVS extra SSIDs + secrets.h networks; radio join happens on the voice task
+  govee::begin();     // background Open API discovery + control
+  music::begin();     // Wi-Fi internet radio decoder, mixed in the audio task
   servo::begin();     // optional: one short probe of SDA18/SCL16. No task and no servo tool unless a PCA9685 answers
   if (aok) xTaskCreatePinnedToCore(audio::task, "audio", 8192, nullptr, 6, nullptr, 0);
   else { strlcpy(voice::errMsg, "audio init", sizeof(voice::errMsg)); voice::setState(VS_ERROR); }
@@ -429,10 +435,14 @@ void loop() {
     if (wifi_mgr::portalActive()) {
       wifi_mgr::requestPortalCancel(); modes::invalidate();
       Serial.println("touch: tap cancels setup AP");
+    } else if (music::pillHit(tp.x, tp.y)) {
+      music::togglePause(); modes::invalidate();
+      Serial.println("touch: tap now-playing pill");
     } else if (modes::id() == modes::TIMER) {
       timer::toggle(t); modes::invalidate();
       Serial.println("touch: tap timer toggle");
     } else {
+      if (music::audible()) music::setDuck(true);
       voice::touchTapReq = true; hud::poke(hud::EX_HAPPY, 700, t);
     }
   }
@@ -461,6 +471,15 @@ void loop() {
     else if (ev == wifi_mgr::EV_ONLINE) { modes::showToast("ONLINE", t); voice::panelDirty = true; }
     else if (ev == wifi_mgr::EV_RADIO_OFF) { modes::showToast("RADIO OFF", t); voice::panelDirty = true; }
     else if (ev == wifi_mgr::EV_SETUP) { modes::showToast("SETUP AP", t); modes::setId(modes::CLOCK, t); voice::panelDirty = true; }
+    if (ev == wifi_mgr::EV_ONLINE) govee::requestDiscover();
+  }
+  {
+    bool duck = voice::state == VS_LISTENING || voice::state == VS_THINKING || voice::state == VS_TALKING || audio::playing;
+    music::setDuck(duck);
+    if (wifi_mgr::portalActive() || wifi_mgr::radioIsOff()) {
+      if (music::active()) music::stop();
+    }
+    if (music::takeDirty()) { modes::invalidate(); voice::panelDirty = true; }
   }
   applyPanel(t);
   uint32_t tr0 = micros();
@@ -493,6 +512,7 @@ void loop() {
       for (int i = 0; i < nrect; i++) pushRegion(rects[i].x, rects[i].y, rects[i].w, rects[i].h, wantDot);
       if (modes::titleVisible(t)) pushRegion(140, 32, 186, 28, wantDot);
       if (timer::active()) pushRegion(80, 388, 306, 24, wantDot);
+      if (music::pillVisible()) pushRegion(70, 396, 326, 32, wantDot);
       if (modes::toastVisible(t)) pushRegion(120, 64, 226, 28, wantDot);
     }
   }

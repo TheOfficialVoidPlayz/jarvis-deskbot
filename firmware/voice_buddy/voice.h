@@ -17,6 +17,9 @@
 #include "idle.h"
 #include "modes.h"
 #include "wifi_mgr.h"
+#include "keys.h"
+#include "govee.h"
+#include "music.h"
 
 // 1: every spoken turn must contain "Jarvis" (see voice_buddy.ino). 0: answer every VAD turn.
 #ifndef REQUIRE_WAKE_WORD
@@ -61,6 +64,8 @@ static String pendingFnOut; static int pendingFnCount = 0;
 static const char *findKey(const char *s, const char *key, const char *from);
 static void jesc(String &o, const char *s);
 static bool jstr(const char *s, const char *key, String &out, const char *from);
+static void sendResponseCreate();
+static bool needResponse = false;
 static volatile bool shakeWakeReq = false;
 static volatile bool panelDirty = true;
 static uint8_t savedMode = 0;
@@ -69,6 +74,24 @@ static char timerSay[96] = "";
 static volatile bool timerSayWait = false;
 static volatile bool offlineAfterSpeech = false;
 static uint32_t offlineSpeechAt = 0;
+static bool goveeHold = false;
+static bool goveeFlush = false;
+static String goveeCall;
+static uint32_t goveeAt = 0;
+static void queueFnOut(const String &callId, const String &out) {
+  String item = "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":\"";
+  jesc(item, callId.c_str()); item += "\",\"output\":\""; jesc(item, out.c_str()); item += "\"}}";
+  pendingFnOut += item; pendingFnOut += '\x01'; pendingFnCount++;
+}
+static void flushFnOut() {
+  if (!pendingFnCount) return;
+  int sent = 0, start = 0;
+  for (int i = 0; i < (int)pendingFnOut.length(); i++) if (pendingFnOut[i] == '\x01') {
+    String one = pendingFnOut.substring(start, i); if (ws.sendText(one.c_str(), one.length())) sent++; start = i + 1; }
+  sendResponseCreate(); needResponse = false;
+  Serial.printf("function_call: sent %d output(s) + response.create\n", sent);
+  pendingFnOut = ""; pendingFnCount = 0; userText = "";
+}
 static void onFunctionCall(const String &name, const String &callId, const String &args) {
   String out;
   if (name == "move_servo") {
@@ -198,19 +221,60 @@ static void onFunctionCall(const String &name, const String &callId, const Strin
     if (!req.length()) req = userText.length() ? userText : String("Sir asked for help");
     Serial.printf("function_call: ask_jarvis request_len=%u\n", (unsigned)req.length());
     if (!summary::commandConfigured()) {
-      out = "{\"status\":\"not_configured\",\"note\":\"SUMMARY_URL_S is not set in secrets.h\"}";
+      out = "{\"status\":\"not_configured\",\"note\":\"Jarvis bridge webhook is not set. Paste SUMMARY_URL_S in secrets.h or save summary_url in Jarvis-Setup.\"}";
     } else if (summary::dispatchCommand(req)) {
       out = "{\"status\":\"dispatched\",\"note\":\"Main Jarvis is handling this now and will reply shortly.\"}";
     } else {
       out = "{\"status\":\"error\",\"note\":\"Could not queue the request.\"}";
     }
+  } else if (name == "govee_list_devices" || name == "govee_power" || name == "govee_brightness" || name == "govee_color") {
+    if (govee::missingKey(out)) {
+      Serial.println("function_call: govee not configured");
+    } else {
+      bool started = false;
+      if (name == "govee_list_devices") started = govee::startList();
+      else if (name == "govee_power") {
+        String dev; jstr(args.c_str(), "device", dev, nullptr);
+        bool on = true; const char *po = findKey(args.c_str(), "on", nullptr);
+        if (po) {
+          if (!strncmp(po, "false", 5) || *po == '0') on = false;
+          else if (*po == '"') on = !(po[1] == 'f' || po[1] == 'F' || po[1] == '0');
+        }
+        started = govee::startPower(dev.length() ? dev.c_str() : "all", on);
+      } else if (name == "govee_brightness") {
+        String dev; jstr(args.c_str(), "device", dev, nullptr);
+        float pct = 50; const char *pp = findKey(args.c_str(), "percent", nullptr);
+        if (pp) pct = (*pp == '"') ? atof(pp + 1) : atof(pp);
+        started = govee::startBrightness(dev.length() ? dev.c_str() : "all", (int)lroundf(pct));
+      } else {
+        String dev, col; jstr(args.c_str(), "device", dev, nullptr); jstr(args.c_str(), "color", col, nullptr);
+        started = govee::startColor(dev.length() ? dev.c_str() : "all", col.c_str(), out);
+        if (!started && out.length()) { queueFnOut(callId, out); return; }
+      }
+      if (!started) out = "{\"ok\":false,\"error\":\"Govee is busy. Try again in a moment.\"}";
+      else {
+        goveeHold = true; goveeCall = callId; goveeAt = millis();
+        Serial.printf("function_call: %s queued\n", name.c_str());
+        return;
+      }
+    }
+  } else if (name == "play_radio") {
+    String st; jstr(args.c_str(), "station_or_url", st, nullptr);
+    if (!st.length()) jstr(args.c_str(), "station", st, nullptr);
+    if (!st.length()) st = "lofi";
+    if (music::play(st.c_str())) {
+      out = "{\"ok\":true,\"station\":\""; jesc(out, music::title()); out += "\"}";
+    } else out = "{\"ok\":false,\"error\":\"station must be lofi, chill, synthwave, jazz, classical, news, or a direct stream URL\"}";
+    Serial.printf("function_call: play_radio %s\n", st.c_str());
+  } else if (name == "stop_music") {
+    music::stop();
+    out = "{\"ok\":true,\"note\":\"radio stopped\"}";
+    Serial.println("function_call: stop_music");
   } else {
     Serial.printf("function_call: unknown tool %s\n", name.c_str());
     out = "{\"ok\":false,\"error\":\"unknown tool\"}";
   }
-  String item = "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"function_call_output\",\"call_id\":\"";
-  jesc(item, callId.c_str()); item += "\",\"output\":\""; jesc(item, out.c_str()); item += "\"}}";
-  pendingFnOut += item; pendingFnOut += '\x01'; pendingFnCount++;
+  queueFnOut(callId, out);
 }
 
 // ---------------- tiny JSON helpers (no allocation-heavy parser needed) ----------------
@@ -274,7 +338,7 @@ static void jesc(String &o, const char *s) {
 }
 
 static bool sendSessionUpdate() {
-  String j; j.reserve(20480);
+  String j; j.reserve(32768);
   j += "{\"type\":\"session.update\",\"session\":{\"voice\":\"" XAI_VOICE "\",\"instructions\":\"";
   jesc(j, JARVIS_INSTRUCTIONS);
   jesc(j, servo::present() ? JARVIS_SERVO_INSTRUCTIONS : JARVIS_NOSERVO_INSTRUCTIONS);
@@ -295,7 +359,7 @@ static bool sendSessionUpdate() {
   // Built-in xAI tools run server-side. ask_jarvis is a client function. move_servo is advertised only when a driver answered at boot.
   j += ",\"tools\":[{\"type\":\"web_search\"},{\"type\":\"x_search\"},"
        "{\"type\":\"function\",\"name\":\"ask_jarvis\","
-       "\"description\":\"Ask the main Jarvis assistant to check or do something that needs Sir's personal accounts, PC, calendar, email, files, finance, Discord, or GitHub. "
+       "\"description\":\"Ask the main Jarvis assistant to check or do something that needs Sir's personal accounts, PC, calendar, email, files, finance, Discord, GitHub, YouTube Music, or Windows media controls such as play a song, pause, next track, or volume. "
        "Use this instead of guessing. After calling, give a brief acknowledgement such as On it, Sir.\","
        "\"parameters\":{\"type\":\"object\",\"properties\":{"
        "\"request\":{\"type\":\"string\",\"description\":\"Concise description of what Sir wants Jarvis to check or do\"}},"
@@ -348,7 +412,33 @@ static bool sendSessionUpdate() {
        "\"description\":\"Set microphone sensitivity for the current room. Use low in a loud room, high on a quiet desk, or a percent from 1 to 100. Raise or lower maps to high or low. Saved across reboots.\","
        "\"parameters\":{\"type\":\"object\",\"properties\":{"
        "\"level\":{\"type\":\"string\",\"description\":\"low, medium, high, or a percent from 1 to 100\"}},"
-       "\"required\":[\"level\"]}}";
+       "\"required\":[\"level\"]}},"
+       "{\"type\":\"function\",\"name\":\"govee_list_devices\","
+       "\"description\":\"List discovered Govee lights and plugs by name.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{}}},"
+       "{\"type\":\"function\",\"name\":\"govee_power\","
+       "\"description\":\"Turn a named Govee device on or off. device may be a fuzzy name such as desk, bedroom, lights, strip, or all.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"device\":{\"type\":\"string\"},\"on\":{\"type\":\"boolean\"}},"
+       "\"required\":[\"device\",\"on\"]}},"
+       "{\"type\":\"function\",\"name\":\"govee_brightness\","
+       "\"description\":\"Set Govee brightness from 1 to 100 percent on a named device or all.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"device\":{\"type\":\"string\"},\"percent\":{\"type\":\"number\"}},"
+       "\"required\":[\"device\",\"percent\"]}},"
+       "{\"type\":\"function\",\"name\":\"govee_color\","
+       "\"description\":\"Set a Govee light color. Accepts red, blue, cyan, gold, warm white, cool white, purple, green, orange, pink, white, or #RRGGBB.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"device\":{\"type\":\"string\"},\"color\":{\"type\":\"string\"}},"
+       "\"required\":[\"device\",\"color\"]}},"
+       "{\"type\":\"function\",\"name\":\"play_radio\","
+       "\"description\":\"Play internet radio on Deskbot's speaker. station_or_url is lofi, chill, synthwave, jazz, classical, news, or a direct MP3 stream URL.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{"
+       "\"station_or_url\":{\"type\":\"string\"}},"
+       "\"required\":[\"station_or_url\"]}},"
+       "{\"type\":\"function\",\"name\":\"stop_music\","
+       "\"description\":\"Stop Deskbot internet radio playback.\","
+       "\"parameters\":{\"type\":\"object\",\"properties\":{}}}";
   if (servo::present()) {
     j += ",{\"type\":\"function\",\"name\":\"move_servo\","
          "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
@@ -403,7 +493,6 @@ static bool sendingMic() {   // privacy dot: socket open, session ready, uplink 
 static volatile bool touchTapReq = false;
 static int expectResponse = 0;                 // response.create we sent (tests, tools, accepted wake turns)
 static bool wakeHit = false, rejectUtterance = false, unconfirmed = false, suppressLog = false, acceptedNew = false;
-static bool needResponse = false;
 static uint32_t needResponseAt = 0;
 static char wakeItem[48] = "";
 static String inflightUser;                    // user text belonging to the response we will log
@@ -541,14 +630,8 @@ static void handleEvent(const char *js) {
     } else {
       onTurnComplete(wakeRequired() ? inflightUser : userText, jarvisText);
       acceptedNew = false;
-      if (pendingFnCount) {                    // tool outputs first, then a single response.create so Jarvis confirms
-        int sent = 0, start = 0;
-        for (int i = 0; i < (int)pendingFnOut.length(); i++) if (pendingFnOut[i] == '\x01') {
-          String one = pendingFnOut.substring(start, i); if (ws.sendText(one.c_str(), one.length())) sent++; start = i + 1; }
-        sendResponseCreate(); needResponse = false;
-        Serial.printf("function_call: sent %d output(s) + response.create\n", sent);
-        pendingFnOut = ""; pendingFnCount = 0; userText = "";
-      }
+      if (goveeHold) goveeFlush = true;       // wait for the Govee task, then send the tool output
+      else if (pendingFnCount) flushFnOut();
     }
   } else if (!strcmp(t, "error")) {
     String m; jstr(js, "message", m); strlcpy(errMsg, m.c_str(), sizeof(errMsg));
@@ -636,6 +719,7 @@ static void task(void *) {
   uint8_t *ub = (uint8_t *)heap_caps_malloc(UPLINK_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   uint32_t backoff = 1000, nextTry = 0; bool want = true;   // connect once at boot
   wifi_mgr::bootConnect();
+  if (wifi_mgr::online()) govee::requestDiscover();
   if (!wifi_mgr::online() && state != VS_ERROR) setState(VS_IDLE);
   for (;;) {
     wifiUp();
@@ -700,6 +784,20 @@ static void task(void *) {
     if (fail) { wsDown("read/send error or server close"); nextTry = millis() + backoff; continue; }
     if (!ws.c.connected()) { wsDown("tcp dropped"); nextTry = millis() + backoff; continue; }
     if (sessionReady && audio::vadDirty) sendVadUpdate();
+    if (goveeHold) lastActivity = millis();
+    if (goveeHold) {
+      String gout;
+      bool got = govee::takeResult(gout);
+      if (!got && millis() - goveeAt > 9000) {
+        gout = "{\"ok\":false,\"error\":\"Govee did not answer in time.\"}";
+        got = true;
+      }
+      if (got) {
+        queueFnOut(goveeCall, gout);
+        goveeHold = false;
+        if (goveeFlush && sessionReady && !responseActive) { goveeFlush = false; flushFnOut(); }
+      }
+    }
     // ---- state upkeep ----
     uint32_t now = millis();
     if (state == VS_TALKING && !responseActive && !audio::playing && audio::play.used() == 0) {

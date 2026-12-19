@@ -20,3 +20,7 @@
 // the HUD band. A message prefixed with "SAY: " is spoken aloud through the voice session.
 // Leave empty if main Jarvis should reply only in Logen's app chat.
 #define NTFY_TOPIC_S ""
+// Optional: Govee Open API key from the Govee Home app (Profile -> Settings -> Apply for API Key).
+// Leave empty to skip on-device light control. You can also paste the key later in Jarvis-Setup;
+// a non-empty NVS govee_key overrides this value and survives firmware flashes.
+#define GOVEE_API_KEY_S ""

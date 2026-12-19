@@ -3,6 +3,26 @@
 // Sensitivity presets scale MIC_GAIN / MIC_GATE_THRESHOLD / VAD_THRESHOLD at runtime
 // and persist as 1..100 in NVS. Rebuild is not required to change rooms.
 
+// Optional Govee Open API key. Existing secrets.h files without this macro still compile.
+// A non-empty NVS govee_key saved from Jarvis-Setup overrides this value.
+#if defined(__has_include)
+#  if __has_include("secrets.h")
+#    include "secrets.h"
+#  endif
+#endif
+#ifndef GOVEE_API_KEY_S
+#define GOVEE_API_KEY_S ""
+#endif
+#ifndef SUMMARY_URL_S
+#define SUMMARY_URL_S ""
+#endif
+#ifndef SUMMARY_KEY_S
+#define SUMMARY_KEY_S ""
+#endif
+#ifndef NTFY_TOPIC_S
+#define NTFY_TOPIC_S ""
+#endif
+
 // ES7210 analog PGA. Hardware max is 37.5 dB (BSP 24 dB was far too quiet).
 #ifndef MIC_GAIN_DB
 #define MIC_GAIN_DB          37.5f

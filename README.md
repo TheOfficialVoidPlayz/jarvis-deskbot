@@ -26,7 +26,7 @@ When the PCA9685 and the two MG90S arrive, wire the driver to SDA 18 / SCL 16 an
 
 `REQUIRE_WAKE_WORD` in that same file defaults to `1`. Jarvis stays silent unless the utterance contains his name. Matching is case-insensitive and accepts common mishearings (`Jarvis`, `Jarvus`, `Jarvas`, `Jervis`, and a few close spellings such as `Jarvice`). Anything else produces no reply audio and no transcript turn; the face returns to idle, and the serial log prints `wake: ignored (no wake word)`. Serial `t`, `w`, and `m`, a servo or `ask_jarvis` tool follow-up, and a spoken ntfy `SAY:` reply still speak. Set `REQUIRE_WAKE_WORD` to `0` to answer every utterance.
 
-The voice session advertises xAI's built-in `web_search` and `x_search` tools, plus the on-device `ask_jarvis` function and the local tools in [Voice commands](#voice-commands). Mic gain, the local noise gate, and server VAD are covered in [Microphone, gate, and VAD](#microphone-gate-and-vad). Public lookups stay on the deskbot. Anything that needs Logen's accounts, PC, calendar, email, files, finance, Discord, or GitHub goes to the main Jarvis assistant. Setup for that bridge is in [Transcript webhook, ask_jarvis, and ntfy](#transcript-webhook-ask_jarvis-and-ntfy). Tool follow-ups still speak when `REQUIRE_WAKE_WORD` is `1`.
+The voice session advertises xAI's built-in `web_search` and `x_search` tools, plus the on-device `ask_jarvis` function and the local tools in [Voice commands](#voice-commands). Mic gain, the local noise gate, and server VAD are covered in [Microphone, gate, and VAD](#microphone-gate-and-vad). Public lookups, Govee lights, timers, HUD controls, and Deskbot radio stay on the device. YouTube Music, PC media keys, accounts, calendar, email, files, finance, Discord, GitHub, reminders, and lists go to the main Jarvis assistant. Setup for that bridge is in [Transcript webhook, ask_jarvis, and ntfy](#transcript-webhook-ask_jarvis-and-ntfy). Tool follow-ups still speak when `REQUIRE_WAKE_WORD` is `1`.
 
 ## Face
 
@@ -86,7 +86,7 @@ The glass is a CST9217 on the board I2C bus (SDA 15, SCL 14, address `0x5A`, res
 | Gesture | Action |
 | --- | --- |
 | Drag or hold | Eyes follow the finger and ignore the IMU gaze until you lift it. |
-| Short tap (Face / Clock / Visualizer) | Brief happy face. Reconnects the voice session when the socket is closed, and stops playback when Jarvis is talking. |
+| Short tap (Face / Clock / Visualizer) | Brief happy face. Reconnects the voice session when the socket is closed, and stops playback when Jarvis is talking. A tap on the Now Playing pill pauses or resumes Deskbot radio. |
 | Short tap (Timer) | Start or pause a 25:00 Pomodoro if no timer is set; otherwise pause or resume the live countdown. |
 | Double-tap (Face) | Cycle the HUD colour theme. |
 | Double-tap (Timer) | Reset the countdown. |
@@ -124,6 +124,12 @@ These local function tools sit in `session.update` next to `web_search`, `x_sear
 | `set_expression` | `happy`, `thinking`, `surprised`, `unimpressed`, `sleepy`, `idle` | Holds that HUD mood briefly, then returns to the state machine. |
 | `set_offline_mode` | `enabled` true/false | True: brief spoken sign-off, close the voice socket, `WIFI_OFF`. False: radio back on and auto-join a known network. |
 | `set_mic_sensitivity` | `low`, `medium`, `high`, or 1–100 | Sets mic gain, local noise gate, and live server-VAD threshold. Saved in NVS. "Lower / raise mic sensitivity" maps to low / high. |
+| `govee_list_devices` | — | Lists cached Govee lights and plugs by name. |
+| `govee_power` | `device`, `on` | Turns a named device, or `all`, on or off. Fuzzy match: `desk`, `bedroom`, `lights`, `strip`. |
+| `govee_brightness` | `device`, `percent` 1–100 | Sets Govee brightness. |
+| `govee_color` | `device`, `color` | Common names (`red`, `blue`, `cyan`, `gold`, `warm white`, `cool white`, `purple`, `green`, `orange`, `pink`, `white`) or `#RRGGBB`. Warm/cool white use `colorTemperatureK`. |
+| `play_radio` | `station_or_url` | Plays Deskbot internet radio: `lofi`, `chill`, `synthwave`, `jazz`, `classical`, `news`, or a direct MP3 URL. |
+| `stop_music` | — | Stops Deskbot radio. |
 
 **ntfy** (the work-status feed). The stream starts when `NTFY_TOPIC_S` (or `ntfy_topic.h`) is non-empty. `ENABLE_NTFY` in `voice_buddy.ino` is no longer required for that. A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts a work state, an expression, or a spoken reply:
 
@@ -184,7 +190,7 @@ Prices and shop links move; the [upstream BOM](https://github.com/summer-exe/des
 Tested upstream with arduino-cli 1.5.1 and the esp32 core 3.3.10.
 
 1. Install the libraries from Waveshare's [ESP32-S3-Touch-AMOLED-1.75 examples](https://www.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.75) (`examples/arduino/libraries`). `voice_buddy` needs `GFX_Library_for_Arduino` and `SensorLib`.
-2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored. Never commit it. You can also generate it with `python3 gen_secrets.py` from `WIFI_SSID`, `WIFI_PASSWORD`, and `XAI_API_KEY` (optional `WIFI_SSID_2`, `WIFI_PASSWORD_2`, `SUMMARY_WEBHOOK_URL`, `SUMMARY_WEBHOOK_KEY`, `NTFY_TOPIC`). For live main-Jarvis commands, set `SUMMARY_URL_S` and `SUMMARY_KEY_S`. For spoken replies on the deskbot, also set `NTFY_TOPIC_S`. Existing `secrets.h` files that only define `WIFI_SSID_S` and `WIFI_PASS_S` still compile.
+2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored. Never commit it. You can also generate it with `python3 gen_secrets.py` from `WIFI_SSID`, `WIFI_PASSWORD`, and `XAI_API_KEY` (optional `WIFI_SSID_2`, `WIFI_PASSWORD_2`, `SUMMARY_WEBHOOK_URL`, `SUMMARY_WEBHOOK_KEY`, `NTFY_TOPIC`, `GOVEE_API_KEY`). For live main-Jarvis commands, set `SUMMARY_URL_S` and `SUMMARY_KEY_S`. For spoken replies on the deskbot, also set `NTFY_TOPIC_S`. For on-device lights, set `GOVEE_API_KEY_S` or paste the key later in Jarvis-Setup. Existing `secrets.h` files that only define `WIFI_SSID_S` and `WIFI_PASS_S` still compile.
 3. Compile and upload:
 
 ```bash
@@ -195,17 +201,39 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,375,159 bytes, 43% of the 3 MB app partition, with 71,620 bytes of static RAM. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+A compile of `firmware/voice_buddy` with arduino-cli, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,432,035 bytes, 45% of the 3 MB app partition, with 75,228 bytes of static RAM. The same size holds for an old-style `secrets.h` without `GOVEE_API_KEY_S` and for a new-style file that defines it. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
 
 ## Portable Wi-Fi and Offline Mode
 
 On boot, and again if the link drops, the deskbot scans nearby 2.4 GHz networks and joins the strongest known SSID. Known networks are home Wi-Fi (`WIFI_SSID_S`), the optional hotspot (`WIFI_SSID_2_S`), and up to two extra SSIDs saved in NVS. The boot join is bounded to about 12 seconds so the face and local modes stay alive.
 
-**Phone hotspot without reflashing.** Hold the Clock dial for about 1.5 seconds. The panel shows `SETUP AP: Jarvis-Setup / 192.168.4.1`. Join the open `Jarvis-Setup` network on your phone; the captive page (or `http://192.168.4.1`) lists nearby SSIDs and lets you type a hotspot name and password. Save writes that network into NVS and connects immediately. Tap the dial to cancel.
+**Phone hotspot without reflashing.** Hold the Clock dial for about 1.5 seconds. The panel shows `SETUP AP: Jarvis-Setup / 192.168.4.1`. Join the open `Jarvis-Setup` network on your phone; the captive page (or `http://192.168.4.1`) lists nearby SSIDs and lets you type a hotspot name and password. Save writes that network into NVS and connects immediately. The same page also saves a Govee API key, Jarvis bridge webhook URL, and webhook key into NVS. Those values override `secrets.h` when non-empty and survive later firmware flashes. Saved secrets are never shown back in the form; a filled field reads `Configured (leave blank to keep)`. Tap the dial to cancel.
 
 **Auto-Offline.** If no known network is in range, the deskbot does not hang or spin WebSocket reconnects. The Clock dial shows `OFFLINE`, and Face mode flashes a short `OFFLINE` / `ONLINE` pill when the link changes. Local features keep running: Jarvis Face and HUD, touch eye-tracking, theme double-tap, swipeable Clock, Pomodoro / countdown and chime, mic-reactive Arc Reactor visualizer, IMU shake and face-down privacy, and local servo gestures. Every 60 seconds a background check looks for a known network again, so turning on a phone hotspot or walking back home brings NTP, ntfy, and xAI Realtime Voice back without a reboot.
 
 **Manual Offline.** Double-tap the Clock dial to switch `OFFLINE - RADIO OFF` (`WiFi.mode(WIFI_OFF)`) for LiPo battery life, and double-tap again to restore auto Wi-Fi. Saying "Jarvis, go into offline mode" calls `set_offline_mode(true)`: Jarvis gives a short sign-off, closes the socket, and turns the radio off.
+
+## Govee lights
+
+Deskbot talks to Govee's official Open API at `https://openapi.api.govee.com`. In the Govee Home app, open Profile, then Settings, then Apply for API Key. Paste that key into `GOVEE_API_KEY_S` in `secrets.h`, or save it once from Jarvis-Setup as `govee_key`. A non-empty NVS value wins over `secrets.h`.
+
+On boot, and again when Wi-Fi comes back, the firmware caches the device list (SKU, device id, name, capabilities) in RAM. Named commands then go straight to `/router/api/v1/device/control` with a `Govee-API-Key` header and a UUID `requestId`. If no key is configured, Jarvis tells you to grab the free key and paste it into Jarvis-Setup or `secrets.h`.
+
+Alexa-style examples:
+
+- "Jarvis, turn on the desk lights."
+- "Jarvis, dim the bedroom strip to 30 percent."
+- "Jarvis, make the lights gold."
+- "Jarvis, set the lights to warm white."
+- "Jarvis, turn everything off."
+
+## Deskbot radio and YouTube Music
+
+The ESP32-S3 has BLE only, so Deskbot cannot be a Classic Bluetooth speaker. Instead it plays public MP3 internet radio on the ES8311 while it is on home Wi-Fi or a phone hotspot. Say "Jarvis, play lofi", "play chill", "play synthwave", "play jazz", "play classical", "play news", or give a direct stream URL. "Stop the music" calls `stop_music`. A compact Now Playing pill appears on the AMOLED; tap it to pause or resume.
+
+Radio ducks while Jarvis is listening or speaking, and while a touch or wake-word turn is in progress, so the voice session and the HUD stay live.
+
+YouTube Music stays on Logen's Windows PC. "Play Daft Punk on YouTube Music", "pause music", "next track", and "volume up" go through `ask_jarvis`. The main Jarvis assistant handles the PC and can speak the result back over ntfy.
 
 ## Transcript webhook, ask_jarvis, and ntfy
 
@@ -222,7 +250,7 @@ These optional paths are the bridge from the deskbot back to the main Jarvis ass
 }
 ```
 
-`reply_topic` is `NTFY_TOPIC_S` (or the `ntfy_topic.h` override). If the topic is blank, `reply_topic` is `""` and the spoken deskbot reply channel stays off; main Jarvis can still answer in Logen's app chat. If `SUMMARY_URL_S` is empty, the tool returns `{"status":"not_configured","note":"SUMMARY_URL_S is not set in secrets.h"}`. Otherwise it returns `{"status":"dispatched","note":"Main Jarvis is handling this now and will reply shortly."}` and Jarvis says a brief acknowledgement such as "On it, Sir." That follow-up still speaks when `REQUIRE_WAKE_WORD` is `1`.
+`reply_topic` is `NTFY_TOPIC_S` (or the `ntfy_topic.h` override). If the topic is blank, `reply_topic` is `""` and the spoken deskbot reply channel stays off; main Jarvis can still answer in Logen's app chat. The webhook URL and key come from NVS when Jarvis-Setup has saved them, otherwise from `SUMMARY_URL_S` and `SUMMARY_KEY_S`. If the URL is empty, the tool reports that the bridge is not configured. Otherwise it returns `{"status":"dispatched","note":"Main Jarvis is handling this now and will reply shortly."}` and Jarvis says a brief acknowledgement such as "On it, Sir." That follow-up still speaks when `REQUIRE_WAKE_WORD` is `1`.
 
 **Spoken reply (`ntfy.h`).** Main Jarvis posts the answer to `https://ntfy.sh/<NTFY_TOPIC_S>`. Prefix the body with `SAY: ` (the prefix is stripped), or send JSON with `"say":"..."`. The deskbot reconnects the voice session if it has gone idle, injects a prompt telling Jarvis to speak that result concisely to Sir, and bypasses the wake-word gate for that reply. The HUD pulses happy for a moment. Leave `NTFY_TOPIC_S` empty if you do not want this channel.
 
@@ -254,7 +282,7 @@ The main Jarvis assistant can publish on that topic while it works, and the desk
 
 | Path | Contents |
 | --- | --- |
-| `firmware/voice_buddy` | Full firmware: face, modes, Grok Voice, servos, Wi-Fi failover / offline, optional webhook and ntfy |
+| `firmware/voice_buddy` | Full firmware: face, modes, Grok Voice, Govee, Deskbot radio, servos, Wi-Fi failover / offline, optional webhook and ntfy |
 | `firmware/face_loop` | HUD face only. Boots into `expr demo` |
 | `firmware/servo_snippet` | PCA9685 helper and the `move_servo` tool definition |
 | `firmware/ble_rssi_test` | Bluetooth RSSI test between two boards |

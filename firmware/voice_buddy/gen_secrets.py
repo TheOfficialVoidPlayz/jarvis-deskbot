@@ -2,7 +2,7 @@
 # Writes secrets.h from env vars WITHOUT printing anything secret. Delete secrets.h after flashing.
 import os, sys
 def c(s): return s.replace('\\', '\\\\').replace('"', '\\"')
-need = ('XAI_API_KEY', 'WIFI_SSID', 'WIFI_PASSWORD')  # SUMMARY_WEBHOOK_URL / SUMMARY_WEBHOOK_KEY / NTFY_TOPIC are optional
+need = ('XAI_API_KEY', 'WIFI_SSID', 'WIFI_PASSWORD')  # SUMMARY_WEBHOOK_URL / SUMMARY_WEBHOOK_KEY / NTFY_TOPIC / GOVEE_API_KEY are optional
 miss = [k for k in need if not os.environ.get(k)]
 if miss: sys.exit('missing env: ' + ','.join(miss))
 p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'secrets.h')
@@ -18,4 +18,5 @@ with os.fdopen(fd, 'w') as f:
     f.write('#define SUMMARY_URL_S "%s"\n' % c(os.environ.get('SUMMARY_WEBHOOK_URL', '')))
     f.write('#define SUMMARY_KEY_S "%s"\n' % c(os.environ.get('SUMMARY_WEBHOOK_KEY', '')))
     f.write('#define NTFY_TOPIC_S "%s"\n' % c(os.environ.get('NTFY_TOPIC', '')))
+    f.write('#define GOVEE_API_KEY_S "%s"\n' % c(os.environ.get('GOVEE_API_KEY', '')))
 print('secrets.h written (values not shown)')

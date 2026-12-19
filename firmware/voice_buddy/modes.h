@@ -10,6 +10,7 @@
 #include "timer.h"
 #include "hud.h"
 #include "narrowfont.h"
+#include "music.h"
 
 namespace modes {
 
@@ -337,6 +338,11 @@ static void paint(uint16_t *fb, const Snap &in) {
   else if (current == VIS) paintVis(in, acc, dimc, eye);
   paintTitle(in.now, eye);
   if (toastVisible(in.now) && current != FACE) pill(233, 78, toast, eye, theme::rgb565(8, 16, 22));
+  if (music::pillVisible()) {
+    char line[28];
+    snprintf(line, sizeof(line), "%s  %s", music::statusWord(), music::title());
+    pill(233, 412, line, eye, theme::rgb565(8, 16, 22));
+  }
 }
 
 // Face-mode overlays: mode pill, mini countdown. Writes into a window of the HUD scratch.
@@ -403,6 +409,38 @@ static void overlayWindow(uint16_t *b, int w, int h, int ox, int oy, uint32_t no
       }
     }
   }
+  if (music::pillVisible()) {
+    char line[28];
+    snprintf(line, sizeof(line), "%s  %s", music::statusWord(), music::title());
+    const char *txt = line;
+    int tw = textWidth(txt, 1);
+    int cx = 233, cy = 412;
+    int x0 = cx - (tw + 22) / 2, y0 = cy - 12;
+    for (int y = y0; y < y0 + 24; y++) for (int x = x0; x < x0 + tw + 22; x++) {
+      if (x < ox || y < oy || x >= ox + w || y >= oy + h) continue;
+      b[(y - oy) * w + (x - ox)] = theme::rgb565(8, 16, 22);
+    }
+    int pen = 0, tx = cx - tw / 2, ty = cy - NF_H / 2;
+    for (const unsigned char *p = (const unsigned char *)txt; *p; p++) {
+      unsigned char ch = *p; if (ch < 32 || ch > 126) ch = '?';
+      const NFGlyph &g = NF_GLYPH[ch - 32];
+      int gx = tx + (pen + 8) / 16 + g.xo; pen += g.adv16;
+      int bpr = (g.w + 1) / 2; const uint8_t *d = NF_DATA + g.off;
+      for (int r = 0; r < NF_H; r++) for (int c = 0; c < g.w; c++) {
+        uint8_t bb = d[r * bpr + c / 2], a = (c & 1) ? (bb & 15) : (bb >> 4);
+        int x = gx + c, y = ty + r;
+        if (!a || x < ox || y < oy || x >= ox + w || y >= oy + h) continue;
+        uint16_t *px = b + (y - oy) * w + (x - ox);
+        if (a >= 15) *px = fg;
+        else {
+          uint16_t src = *px;
+          int br = (src >> 11) << 3, bg = ((src >> 5) & 63) << 2, bb2 = (src & 31) << 3;
+          int cr = (fg >> 11) << 3, cg = ((fg >> 5) & 63) << 2, cb = (fg & 31) << 3;
+          *px = theme::rgb565(br + (cr - br) * a / 15, bg + (cg - bg) * a / 15, bb2 + (cb - bb2) * a / 15);
+        }
+      }
+    }
+  }
   if (toastVisible(now)) {
     const char *txt = toast;
     int tw = textWidth(txt, 1);
@@ -443,6 +481,7 @@ static uint32_t signature(const Snap &in) {
   s = s * 33u + (in.wifi ? 1 : 0) + (in.session ? 2 : 0) + (in.ntfy ? 4 : 0) + (in.muted ? 8 : 0);
   s = s * 33u + (in.offline ? 1 : 0) + (in.radioOff ? 2 : 0) + (in.setupAp ? 4 : 0);
   s = s * 33u + (toastVisible(in.now) ? 1u : 0u);
+  s = s * 33u + (music::pillVisible() ? 1u : 0u) + (music::audible() ? 2u : 0u);
   return s;
 }
 
@@ -451,7 +490,7 @@ static bool dirty(const Snap &in) {
   if (fullNeed || sig != lastSig) { lastSig = sig; return true; }
   if (current == VIS) return true;          // visualizer is live
   if (current == TIMER && timer::running()) return (in.now % 80) < 20;
-  if (titleVisible(in.now) || toastVisible(in.now)) return true;
+  if (titleVisible(in.now) || toastVisible(in.now) || music::pillVisible()) return true;
   return false;
 }
 

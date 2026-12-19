@@ -10,6 +10,8 @@
 #include <DNSServer.h>
 #include <time.h>
 #include "secrets.h"
+#include "keys.h"
+#include "govee.h"
 
 #ifndef WIFI_SSID_S
 #define WIFI_SSID_S ""
@@ -301,12 +303,13 @@ static void htmlEsc(String &o, const char *s) {
 }
 
 static void sendPortalPage(const char *note) {
-  String h; h.reserve(2800);
+  String h; h.reserve(4200);
   h += F("<!DOCTYPE html><html><head><meta charset=utf-8>"
          "<meta name=viewport content='width=device-width,initial-scale=1'>"
          "<title>Jarvis Setup</title><style>"
          "body{font-family:sans-serif;background:#071016;color:#d7f7ff;margin:24px;}"
          "h1{color:#00e5ff;font-size:22px;margin:0 0 8px}"
+         "h2{color:#00e5ff;font-size:18px;margin:28px 0 8px}"
          "p{color:#8fb4be;line-height:1.4}"
          "label{display:block;margin:12px 0 4px;color:#00e5ff}"
          "input,select,button{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;"
@@ -326,6 +329,16 @@ static void sendPortalPage(const char *note) {
   h += F("</select><label>SSID</label><input id=ssid name=ssid maxlength=32 required>"
          "<label>Password</label><input name=pass type=password maxlength=63>"
          "<button type=submit>Save and connect</button></form>"
+         "<h2>Keys and Jarvis bridge</h2>"
+         "<p>Paste a Govee API key and the main Jarvis webhook. Saved keys stay in NVS across firmware flashes. Leave a field blank to keep the current value. Secrets are never shown back.</p>"
+         "<form method=POST action=/keys>");
+  h += F("<label>Govee API Key</label><input name=govee_key type=password maxlength=95 autocomplete=off placeholder=\"");
+  h += keys::goveeSaved() ? F("Configured (leave blank to keep)") : F("Paste Govee API key");
+  h += F("\"><label>Jarvis Bridge Webhook URL</label><input name=summary_url type=password maxlength=191 autocomplete=off placeholder=\"");
+  h += keys::urlSaved() ? F("Configured (leave blank to keep)") : F("https://...");
+  h += F("\"><label>Jarvis Bridge Webhook Key</label><input name=summary_key type=password maxlength=127 autocomplete=off placeholder=\"");
+  h += keys::keySaved() ? F("Configured (leave blank to keep)") : F("Bearer token");
+  h += F("\"><button type=submit>Save keys</button></form>"
          "<p>Open http://192.168.4.1 if this page did not appear on its own.</p>"
          "</body></html>");
   http.send(200, "text/html", h);
@@ -350,6 +363,19 @@ static void handleSave() {
               "<h1 style='color:#00e5ff'>Saved</h1><p>Jarvis is joining that network now. You can close this page.</p>"
               "</body></html>"));
 }
+static void handleKeys() {
+  String govee = http.arg("govee_key");
+  String url = http.arg("summary_url");
+  String key = http.arg("summary_key");
+  govee.trim(); url.trim(); key.trim();
+  if (url.length() && !url.startsWith("https://")) {
+    sendPortalPage("Bridge URL must start with https://");
+    return;
+  }
+  bool any = keys::savePortal(govee, url, key);
+  if (any) govee::requestDiscover();
+  sendPortalPage(any ? "Keys saved. Leave a field blank later to keep it." : "No new key values were entered.");
+}
 static void handleRedirect() {
   http.sendHeader("Location", "http://192.168.4.1/", true);
   http.send(302, "text/plain", "");
@@ -359,6 +385,7 @@ static void startHttp() {
   if (httpStarted) return;
   http.on("/", HTTP_GET, handleRoot);
   http.on("/save", HTTP_POST, handleSave);
+  http.on("/keys", HTTP_POST, handleKeys);
   http.on("/generate_204", HTTP_GET, handleRedirect);
   http.on("/gen_204", HTTP_GET, handleRedirect);
   http.on("/hotspot-detect.html", HTTP_GET, handleRedirect);

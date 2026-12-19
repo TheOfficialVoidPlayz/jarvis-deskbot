@@ -14,6 +14,7 @@
 #include "es7210_mini.h"
 #include "ring.h"
 #include "config.h"
+#include "music.h"
 #include <Preferences.h>
 #include <math.h>
 #include <string.h>
@@ -359,6 +360,17 @@ static void task(void *) {
     if (n < need) memset((uint8_t *)pb + n, 0, need - n);
     float pr = rms(pb, chunk);
     for (int i = 0; i < chunk; i++) { txb[2 * i] = pb[i]; txb[2 * i + 1] = pb[i]; }
+    // Mix internet radio after measuring TTS RMS so radio does not look like Jarvis speaking.
+    if (music::audible() && chunk <= 512) {
+      static int16_t radioPcm[512];
+      music::pull(radioPcm, chunk);
+      for (int i = 0; i < chunk; i++) {
+        int a = (int)txb[2 * i] + (int)radioPcm[i];
+        if (a > 32767) a = 32767;
+        if (a < -32768) a = -32768;
+        txb[2 * i] = txb[2 * i + 1] = (int16_t)a;
+      }
+    }
     mixChime(txb, chunk);
     uint32_t tw = micros(); size_t w = 0; i2s_channel_write(tx, txb, chunk * 4, &w, pdMS_TO_TICKS(100)); tw = micros() - tw;
     if (tw > stWrMaxUs) stWrMaxUs = tw;
