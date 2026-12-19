@@ -1,10 +1,16 @@
 // Deskbot voice firmware (phase 1) for Waveshare ESP32-S3-Touch-AMOLED-1.75.
+// Servos are optional. 1 (default): probe SDA18/SCL16 for a PCA9685 and enable motion only if it answers.
+// 0: never touch the servo bus. Face and voice work either way. Plug the driver in later and reboot.
+#ifndef ENABLE_SERVOS
+#define ENABLE_SERVOS 1
+#endif
 // Face loop + tilt (convex-lens) + dizzy-on-shake from face_loop, plus a Grok Voice realtime session ("Jarvis")
 // using the on-board ES7210 mics and ES8311 speaker. Face shows conversation states.
 // Modified for the Jarvis Deskbot fork: the spoken assistant identity is Jarvis.
 #include <Arduino.h>
 #include "Arduino_GFX_Library.h"
 #include "face.h"
+#include "hud.h"
 #include <Wire.h>
 #include "SensorQMI8658.hpp"
 #ifndef ENABLE_NTFY
@@ -46,11 +52,11 @@ Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SD
 Arduino_CO5300 *gfx = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
 
 static uint16_t *buf = nullptr;
-static face::Anim anim;
+static uint8_t *plate = nullptr;
 static face::Tilt tilt;
 static SensorQMI8658 qmi;
 static bool imuOk = false;
-static int dizzyIdx = -1, pIdle = 0, pJoy = -1, pSkeptical = -1, pUnimpressed = -1, pSleepy = -1, pShifty = -1, pStartled = -1;
+static uint32_t bootMs = 0;
 
 static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 struct Shared { float ox, oy, rot, drift; bool moving; float tx, ty, roll, tox, toy, gyro, gw[3], gb[3], acc[3], base[3]; uint32_t imuUs; volatile bool dizzy; };
@@ -89,8 +95,6 @@ static void imuTask(void *) {
   }
 }
 
-static int poseIdx(const char *prefix) { for (int i = 0; i < NPOSES; i++) if (!strncmp(POSES[i].name, prefix, strlen(prefix))) return i; return -1; }
-
 #if TLS_PSRAM
 static void *tlsCalloc(size_t n, size_t sz) {
   if (n && sz > SIZE_MAX / n) return nullptr;
@@ -116,10 +120,13 @@ void setup() {
   buf = (uint16_t *)ps_malloc(LCD_WIDTH * LCD_HEIGHT * 2);
   if (!buf) buf = (uint16_t *)malloc(LCD_WIDTH * LCD_HEIGHT * 2);
   if (!buf) { Serial.println("framebuffer alloc failed"); while (1) delay(1000); }
-  face::rng = esp_random();
-  dizzyIdx = poseIdx("dizzy"); pJoy = poseIdx("joy"); pSkeptical = poseIdx("skeptical"); pUnimpressed = poseIdx("unimpressed");
-  pSleepy = poseIdx("sleepy"); pShifty = poseIdx("shifty"); pStartled = poseIdx("startled"); pIdle = poseIdx("idle");
-  anim.skipPose = dizzyIdx;
+  plate = (uint8_t *)ps_malloc(LCD_WIDTH * LCD_HEIGHT);
+  if (!plate) plate = (uint8_t *)malloc(LCD_WIDTH * LCD_HEIGHT);
+  if (!plate) { Serial.println("hud plate alloc failed"); while (1) delay(1000); }
+  hud::rng = esp_random();
+  hud::buildPlate(plate, LCD_WIDTH);
+  bootMs = millis();
+  Serial.println("expr: idle listening thinking talking happy sleepy surprised unimpressed error demo auto");
   Wire.begin(IIC_SDA, IIC_SCL);
   Wire.setClock(400000);
   // audio codecs first: nothing else touches I2C yet (IMU task starts below)
@@ -136,7 +143,7 @@ void setup() {
     sh.drift = 1.f;
     xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 3, nullptr, 0);
   }
-  servo::begin();     // I2C scans (internal bus read-only) + PCA9685 on its own bus Wire1 SDA18/SCL16; nothing driven at boot; task core 1 prio 1
+  servo::begin();     // optional: one short probe of SDA18/SCL16. No task and no servo tool unless a PCA9685 answers
   if (aok) xTaskCreatePinnedToCore(audio::task, "audio", 8192, nullptr, 6, nullptr, 0);
   else { strlcpy(voice::errMsg, "audio init", sizeof(voice::errMsg)); voice::setState(VS_ERROR); }
   // prio 3 > loop()'s 1: the socket is drained as soon as data arrives (at equal prio, render+push (~30 ms/frame) delayed reads,
@@ -149,49 +156,40 @@ void setup() {
 #if ENABLE_NTFY
   xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
 #endif
-  anim.segStart = millis();
   Serial.printf("voice_buddy started, heap %u psram %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 }
 
-// Apply conversation state to the face. Tilt/shake are applied on top in every state.
-static uint16_t faceColor = face::WHITE85;
-static float mouthOpen = 0;
-static void applyState(uint32_t t) {
+// Map the voice / work-status state onto a HUD expression. A serial or ntfy "expr" override wins inside hud::tick.
+static uint8_t baseExpr(uint32_t t, hud::Input &in) {
+  in.hintW = 0; in.hintX = 0; in.hintY = 0;
   VState s = voice::state;
-  anim.lockPose = -1; anim.gazeLock = false; anim.eyeScale = 1.f; faceColor = face::WHITE85;
-  float talk = 0;
+  uint8_t e = hud::EX_IDLE;
+  bool busy = false;
   switch (s) {
-    case VS_BOOT: case VS_CONNECTING:
-      anim.lockPose = pSleepy; anim.gazeLock = true; anim.tgx = 70.f * sinf(t * 0.0025f); anim.tgy = 0; break;   // waking up, scanning
-    case VS_LISTENING:
-      anim.lockPose = pIdle; anim.gazeLock = true; anim.tgx = 0; anim.tgy = 0; anim.eyeScale = 1.12f; break;  // attentive, looking at you
-    case VS_THINKING:
-      anim.lockPose = pShifty; anim.gazeLock = true; anim.tgx = 40.f; anim.tgy = -30.f; break;                // eyes up and aside
-    case VS_TALKING:
-      anim.lockPose = pIdle; anim.gazeLock = true; anim.tgx = 0; anim.tgy = 0;
-      talk = audio::level; anim.eyeScale = 1.f + 0.05f * talk; break;
-    case VS_DONE:
-      anim.lockPose = pJoy; break;
-    case VS_ERROR:
-      anim.lockPose = pUnimpressed; break;                                     // normal colours; the error text shows in the status band
-    default:                                                                                                  // idle: work status or original loop
+    case VS_BOOT: case VS_CONNECTING:   // wake: eyes open, glance sweeping the room
+      e = hud::EX_IDLE; in.hintW = 0.85f; in.hintX = 22.f * sinf(t * 0.0022f); break;
+    case VS_LISTENING: e = hud::EX_LISTENING; break;
+    case VS_THINKING:  e = hud::EX_THINKING; break;
+    case VS_TALKING:   e = hud::EX_TALKING; break;
+    case VS_DONE:      e = hud::EX_HAPPY; break;
+    case VS_ERROR:     e = hud::EX_ERROR; break;
+    default:
       if (!voice::wsOpen) {
         work::Snap w = work::snapshot();
-        switch (w.st) {
-          case work::W_THINKING: anim.lockPose = pShifty; anim.gazeLock = true; anim.tgx = -40.f; anim.tgy = -35.f; break;
-          case work::W_TYPING:   anim.lockPose = pIdle; anim.gazeLock = true; anim.tgx = 30.f * sinf(t * 0.004f); anim.tgy = 40.f; anim.eyeScale = 0.95f; break;
-          case work::W_WAIT:     anim.lockPose = pSleepy; break;
-          case work::W_DONE:     if (t - w.at < 2500) anim.lockPose = pJoy; break;    // brief joy, then idle; text clears at 10 s
-          default: break;
-        }
+        if (w.st == work::W_THINKING) { e = hud::EX_THINKING; busy = true; }
+        else if (w.st == work::W_TYPING) {
+          e = hud::EX_IDLE; busy = true; in.hintW = 0.75f; in.hintX = 16.f * sinf(t * 0.0035f); in.hintY = 12.f;
+        } else if (w.st == work::W_WAIT) { e = hud::EX_SLEEPY; busy = true; }
+        else if (w.st == work::W_DONE && t - w.at < 2500) { e = hud::EX_HAPPY; busy = true; }
+      }
+      if (!busy && s == VS_IDLE) {
+        uint32_t since = voice::lastActivity ? voice::lastActivity : bootMs;
+        if (since && t - since > hud::SLEEPY_AFTER_MS) e = hud::EX_SLEEPY;
       }
       break;
   }
-  mouthOpen += (talk - mouthOpen) * (talk > mouthOpen ? 0.7f : 0.3f);
-  if (s != VS_TALKING) mouthOpen *= 0.8f;
+  return e;
 }
-
-static int px0 = 0, py0 = 0, px1 = 0, py1 = 0;
 // ---- privacy / listening dot: fixed screen-space overlay (not part of the face transform) ----
 #define DOT_CX 233            // top-center; at y=44 the round panel's visible half-width is ~130 px
 #define DOT_CY 44
@@ -208,7 +206,6 @@ static bool dotShown = false; static uint32_t dotDraws = 0;
 #define BAND_Y0 60
 #define BAND_H  (NF_H + 2)    // 21 px: 19 px glyph box + 1 px margin top/bottom
 static uint8_t band[BAND_W * BAND_H] __attribute__((aligned(4)));    // alpha 0..15, 0 = transparent
-static uint16_t *bandPush = nullptr;
 static uint32_t bandSig = 0; static bool bandHas = false; static uint32_t bandDraws = 0, bandLastSeq = 0xFFFFFFFF;
 static int asciiOf(const char *in, char *out, int cap) {   // UTF-8 -> printable ASCII ('?' per non-ASCII code point)
   int n = 0; for (const unsigned char *p = (const unsigned char *)in; *p && n < cap - 1; p++) {
@@ -257,26 +254,25 @@ static void dotFill(uint16_t *b, int w, int h, int ox, int oy) {   // composite 
 }
 static uint32_t frames = 0, fpsT0 = 0, lastLog = 0, accRender = 0, accPush = 0, accArea = 0, lastStatus = 0;
 
+// Colorize a plate region, paint the HUD parts that cross it, then the dot and status band. buf is the full-frame scratch.
+static void pushRegion(int x, int y, int w, int h, bool dotOn) {
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > LCD_WIDTH) w = LCD_WIDTH - x;
+  if (y + h > LCD_HEIGHT) h = LCD_HEIGHT - y;
+  x &= ~1; y &= ~1; w &= ~1; h &= ~1;
+  if (w < 2 || h < 2) return;
+  hud::paint(buf, w, h, x, y);
+  if (dotOn) dotFill(buf, w, h, x, y);
+  bandFill(buf, w, h, x, y);
+  gfx->draw16bitRGBBitmap(x, y, buf, w, h);
+  accArea += (uint32_t)w * (uint32_t)h;
+}
+
 void loop() {
   uint32_t t = millis();
   Shared s;
   portENTER_CRITICAL(&mux); s = sh; sh.dizzy = false; portEXIT_CRITICAL(&mux);
-  if (imuOk) {
-    anim.fx = s.ox; anim.fy = s.oy; anim.rot = s.rot; anim.driftScale = s.drift;
-    if (s.dizzy && dizzyIdx >= 0) anim.forcePose = dizzyIdx;
-  }
-  applyState(t);
-  uint32_t tr0 = micros();
-  face::Eye L, R, M;
-  face::frame(anim, t, L, R);
-  bool showMouth = mouthOpen > 0.03f;
-  if (showMouth) face::mouth(anim, mouthOpen, M);
-  int x0 = 9999, y0 = 9999, x1 = -9999, y1 = -9999;
-  face::bbox(L, x0, y0, x1, y1); face::bbox(R, x0, y0, x1, y1); if (showMouth) face::bbox(M, x0, y0, x1, y1);
-  int nx0 = x0, ny0 = y0, nx1 = x1, ny1 = y1;
-  if (px1 > px0) { x0 = min(x0, px0); y0 = min(y0, py0); x1 = max(x1, px1); y1 = max(y1, py1); }
-  // dot: on a show/hide transition redraw its square (cleared to black, face + dot composited) in its own small push;
-  // while shown, re-composite it whenever the face's dirty rect overlaps it, so the face never paints over it.
   // work-status band: rebuild when the message, state or scroll position changes; clear 10 s after "done"
   work::Snap ws = work::snapshot();
   if (ws.st == work::W_DONE && t - ws.at > 10000) { work::clearIfSeq(ws.seq); ws.st = work::W_NONE; ws.text[0] = 0; }
@@ -295,52 +291,47 @@ void loop() {
   }
   bool wantDot = voice::sendingMic();
   bool dotChange = wantDot != dotShown;
-  x0 = max(0, x0 - 1) & ~1; y0 = max(0, y0 - 1) & ~1;
-  x1 = min(LCD_WIDTH, (x1 + 2) & ~1); y1 = min(LCD_HEIGHT, (y1 + 2) & ~1);
-  int w = x1 - x0, h = y1 - y0;
-  uint32_t tp0 = micros(), tp1 = tp0;
-  if (w > 0 && h > 0) {
-    memset(buf, 0, w * h * 2);
-    face::fill(L, buf, w, h, x0, y0, faceColor);
-    face::fill(R, buf, w, h, x0, y0, faceColor);
-    if (showMouth) face::fill(M, buf, w, h, x0, y0, faceColor);
-    if (wantDot) dotFill(buf, w, h, x0, y0);   // face rect overlapping the dot: keep the dot on top (no-op otherwise)
-    bandFill(buf, w, h, x0, y0);               // same for the work-status text
-    tp0 = micros();
-    gfx->draw16bitRGBBitmap(x0, y0, buf, w, h);
-    tp1 = micros();
-    accArea += w * h;
+  hud::Input in;
+  memset(&in, 0, sizeof(in));
+  in.now = t;
+  in.talk = audio::level;
+  in.mic = audio::micLevel;
+  if (imuOk) { in.tiltX = s.ox; in.tiltY = s.oy; in.roll = s.rot; }
+  if (s.dizzy) hud::poke(hud::EX_SURPRISED, 800, t);   // a shake still startles him
+  in.base = baseExpr(t, in);
+  uint32_t tr0 = micros();
+  hud::tick(in);
+  bool full = hud::consumeFull();
+  hud::Rect rects[16];
+  int nrect = hud::collect(rects, 16);
+  uint32_t tp0 = micros();
+  if (full) {
+    for (int y = 0; y < LCD_HEIGHT; y += 120) {
+      int bh = min(120, LCD_HEIGHT - y); bh &= ~1;
+      pushRegion(0, y, LCD_WIDTH, bh, wantDot);
+    }
+  } else {
+    for (int i = 0; i < nrect; i++) pushRegion(rects[i].x, rects[i].y, rects[i].w, rects[i].h, wantDot);
   }
+  uint32_t tp1 = micros();
   if (dotChange) {
-    const int dw = DOT_X1 - DOT_X0, dh = DOT_Y1 - DOT_Y0;
-    static uint16_t db[18 * 18] __attribute__((aligned(4)));
-    memset(db, 0, sizeof(db));
-    face::fill(L, db, dw, dh, DOT_X0, DOT_Y0, faceColor); face::fill(R, db, dw, dh, DOT_X0, DOT_Y0, faceColor);
-    if (showMouth) face::fill(M, db, dw, dh, DOT_X0, DOT_Y0, faceColor);
-    if (wantDot) dotFill(db, dw, dh, DOT_X0, DOT_Y0);
-    gfx->draw16bitRGBBitmap(DOT_X0, DOT_Y0, db, dw, dh);
-    int lit = 0; for (int i = 0; i < dw * dh; i++) lit += db[i] == DOT_COLOR;
+    pushRegion(DOT_X0, DOT_Y0, DOT_X1 - DOT_X0, DOT_Y1 - DOT_Y0, wantDot);
     dotShown = wantDot; dotDraws++;
-    Serial.printf("dot: %s (overlay %dx%d at %d,%d, green px %d, ws %s session %s uplink %d)\n", wantDot ? "on" : "off", dw, dh, DOT_X0, DOT_Y0, lit,
+    Serial.printf("dot: %s (ws %s session %s uplink %d)\n", wantDot ? "on" : "off",
                   voice::wsOpen ? "open" : "closed", voice::sessionReady ? "ready" : "-", (int)audio::uplinkEnabled);
   }
-  if (bandChange) {   // own small push: black + face pixels in that strip + text on top (no stray pixels when it changes/clears)
-    if (!bandPush) bandPush = (uint16_t *)heap_caps_malloc(BAND_W * BAND_H * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (bandPush) {
-      memset(bandPush, 0, BAND_W * BAND_H * 2);
-      face::fill(L, bandPush, BAND_W, BAND_H, BAND_X0, BAND_Y0, faceColor); face::fill(R, bandPush, BAND_W, BAND_H, BAND_X0, BAND_Y0, faceColor);
-      if (showMouth) face::fill(M, bandPush, BAND_W, BAND_H, BAND_X0, BAND_Y0, faceColor);
-      bandFill(bandPush, BAND_W, BAND_H, BAND_X0, BAND_Y0);
-      gfx->draw16bitRGBBitmap(BAND_X0, BAND_Y0, bandPush, BAND_W, BAND_H);
-      bandDraws++;
-      if (ws.seq != bandLastSeq) {   // log once per new message (not per scroll step)
-        bandLastSeq = ws.seq; int lit = 0; for (int i = 0; i < BAND_W * BAND_H; i++) lit += band[i] != 0;
-        Serial.printf("work: drew status band state=%s chars=%d scroll=%d text_px=%d face=%s\n", work::W_NAME[ws.st], alen, atw > BAND_W, lit,
-                      voice::wsOpen ? "voice" : (ws.st == work::W_NONE ? "idle" : work::W_NAME[ws.st]));
-      }
+  if (bandChange) {
+    int x = BAND_X0 & ~1, y = BAND_Y0 & ~1;
+    int w = ((BAND_X0 + BAND_W + 1) & ~1) - x;
+    int h = ((BAND_Y0 + BAND_H + 1) & ~1) - y;
+    pushRegion(x, y, w, h, wantDot);
+    bandDraws++;
+    if (ws.seq != bandLastSeq) {
+      bandLastSeq = ws.seq; int lit = 0; for (int i = 0; i < BAND_W * BAND_H; i++) lit += band[i] != 0;
+      Serial.printf("work: drew status band state=%s chars=%d scroll=%d text_px=%d face=%s expr=%s\n", work::W_NAME[ws.st], alen, atw > BAND_W, lit,
+                    voice::wsOpen ? "voice" : (ws.st == work::W_NONE ? "idle" : work::W_NAME[ws.st]), hud::exprName());
     }
   }
-  px0 = nx0; py0 = ny0; px1 = nx1; py1 = ny1;
   accRender += tp0 - tr0; accPush += tp1 - tp0; frames++;
 #if TILT_LOG
   if (t - lastLog >= 100) {
@@ -348,20 +339,33 @@ void loop() {
     lastLog = t;
   }
 #endif
-  // serial debug: 'd' = capture 3 s of raw 4-slot mic frames and print as base64
+  // serial: single-key debug (s0/s1, m, t, w, d) and "expr <name>" lines for the face
   if (Serial.available()) {
     int ch = Serial.read();
     static bool sPrefix = false;   // 's0' / 's1' = wiggle servo 0/1 locally (no voice session)
+    static char eline[32]; static uint8_t eln = 0;
     if (sPrefix) { sPrefix = false;
       if (ch == '0' || ch == '1') { const char *e = servo::request(ch - '0', servo::A_WIGGLE); Serial.printf("serial: s%c wiggle -> %s\n", ch, e ? e : "queued"); } }
-    else if (ch == 's') sPrefix = true;
-    if (ch == 'm') { voice::testMotor = true; voice::testReq = true; }   // voice function-call test: injects "모터 0번 움직여봐"
-    if (ch == 't') voice::testReq = true;
-    if (ch == 'w') { voice::testShort = true; voice::testReq = true; }
-    if (ch == 'd' && !audio::dumpWant) {
+    else if (eln == 0 && ch == 's') sPrefix = true;
+    else if (eln == 0 && ch == 'm') { voice::testMotor = true; voice::testReq = true; }   // injects "모터 0번 움직여봐"
+    else if (eln == 0 && ch == 't') voice::testReq = true;
+    else if (eln == 0 && ch == 'w') { voice::testShort = true; voice::testReq = true; }
+    else if (eln == 0 && ch == 'd' && !audio::dumpWant) {
       if (!audio::dumpBuf) audio::dumpBuf = (int16_t *)heap_caps_malloc(16000 * 3 * 8, MALLOC_CAP_SPIRAM);
       if (audio::dumpBuf) { audio::dumpFrames = 0; audio::dumpWant = 16000 * 3; Serial.println("dump: capturing 3 s"); }
-    }
+    } else if (ch == '\n' || ch == '\r') {
+      eline[eln] = 0;
+      if (eln >= 5 && !strncmp(eline, "expr ", 5)) {
+        const char *arg = eline + 5;
+        while (*arg == ' ') arg++;
+        if (!strcmp(arg, "?") || !strcmp(arg, "help"))
+          Serial.println("expr: idle listening thinking talking happy sleepy surprised unimpressed error demo auto");
+        else if (hud::command(arg))
+          Serial.printf("expr: %s (%s)\n", hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : hud::EXPR_NAME[hud::overrideId()]), hud::exprName());
+        else Serial.println("expr: unknown name");
+      }
+      eln = 0;
+    } else if (eln < sizeof(eline) - 1 && ch >= 32) eline[eln++] = (char)ch;
   }
   if (audio::dumpBuf && !audio::dumpWant && audio::dumpFrames) {
     Serial.setTxTimeoutMs(200);
@@ -372,9 +376,10 @@ void loop() {
   }
   if (t - lastStatus >= 2000) {
     float sec = (t - fpsT0) / 1000.f; float fps = sec > 0 ? frames / sec : 0;
-    Serial.printf("status: %s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
+    Serial.printf("status: %s expr %s/%s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
                   "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | heap %u (min %u) psram %u\n",
-      VS_NAME[voice::state], fps, frames ? (unsigned)(accRender / frames) : 0, frames ? (unsigned)(accPush / frames) : 0,
+      VS_NAME[voice::state], hud::exprName(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : "hold"),
+      fps, frames ? (unsigned)(accRender / frames) : 0, frames ? (unsigned)(accPush / frames) : 0,
       WiFi.status() == WL_CONNECTED ? "up" : "down", WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
       voice::wsOpen ? "open" : "closed", voice::sessionReady ? "ready" : "-",
       (unsigned)voice::reconnects, (unsigned)voice::connectedSec(), (unsigned)audio::wakes, audio::stChunks ? (unsigned)(audio::stGate * 100 / audio::stChunks) : 0, (int)dotShown, audio::codecAttempt ? (audio::codecAttempt == 1 ? "ok@1" : audio::codecAttempt == 2 ? "ok@2" : audio::codecAttempt == 3 ? "ok@3" : audio::codecAttempt == 4 ? "ok@4" : "ok@5") : "FAIL", work::streamUp ? "up" : "down", (unsigned)work::rxMsgs, (unsigned)work::reconnects,

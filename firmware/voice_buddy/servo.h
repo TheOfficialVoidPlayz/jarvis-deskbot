@@ -23,6 +23,7 @@ enum Act : uint8_t { A_WIGGLE, A_CENTER, A_ANGLE };
 struct Cmd { uint8_t ch; Act act; int8_t deg; };
 static QueueHandle_t q = nullptr;
 static char lastResult[96] = "";
+static bool present() { return addr != 0; }
 
 static bool wr(uint8_t a, uint8_t r, const uint8_t *d, size_t n) {
   bus.beginTransmission(a); bus.write(r); for (size_t i = 0; i < n; i++) bus.write(d[i]);
@@ -33,29 +34,39 @@ static int rd(uint8_t a, uint8_t r) {
   if (bus.requestFrom((int)a, 1) != 1) { i2cErr++; return -1; } return bus.read();
 }
 static bool looksLikePca(uint8_t a) { return rd(a, 0x02) == 0xE2 && rd(a, 0x05) == 0xE0; }   // SUBADR1, ALLCALLADR (never written)
-static void scanBus(TwoWire &w, const char *name, uint8_t *found, int &nf) {   // address-only probes
-  char list[200] = ""; size_t n = 0; nf = 0;
-  for (uint8_t a = 1; a < 127; a++) { w.beginTransmission(a); if (w.endTransmission() == 0) { found[nf++] = a; n += snprintf(list + n, sizeof(list) - n, " 0x%02X", a); } }
-  Serial.printf("i2c: scan %s found %d:%s\n", name, nf, nf ? list : " none");
+
+// One address probe. slow is set when the bus did not NACK promptly (floating SDA/SCL, nothing wired).
+static bool probe(uint8_t a, bool &slow) {
+  uint32_t t = millis();
+  bus.beginTransmission(a);
+  uint8_t e = bus.endTransmission();
+  slow = (uint32_t)(millis() - t) >= 12;
+  return e == 0;
 }
 
-// Boot: scan both buses and identify. Address-only probes and register READS only; nothing is written to any device here.
+// Boot: look only on the servo bus. The codec/IMU bus is not scanned. Nothing is written.
+// A slow first probe means the header is empty, so we stop instead of walking every address.
 static bool busOk = false;
 static void scan() {
-  uint8_t found[128]; int nf = 0;
-  scanBus(Wire, "internal SDA15/SCL14", found, nf);                 // read-only, for the log
   busOk = bus.begin(SERVO_SDA, SERVO_SCL, 100000);
-  if (!busOk) { Serial.println("servo: Wire1 begin on SDA18/SCL16 failed - servo control disabled"); return; }
-  bus.setTimeOut(20);
-  scanBus(bus, "servo SDA18/SCL16 @100kHz", found, nf);
-  for (int i = 0; i < nf; i++) if (found[i] == 0x70) allCallSeen = true;
-  for (int i = 0; i < nf && !addr; i++) {
-    uint8_t a = found[i]; if (a < 0x40 || a > 0x7F || a == 0x70) continue;
-    if (looksLikePca(a)) addr = a;
+  if (!busOk) { Serial.println("servo: Wire1 begin on SDA18/SCL16 failed - face and voice only"); return; }
+  bus.setTimeOut(15);
+  bool slow = false;
+  bool ack = probe(0x40, slow);
+  if (!ack && slow) { Serial.println("servo: SDA18/SCL16 idle - no PCA9685 wired, face and voice only"); return; }
+  if (ack && looksLikePca(0x40)) addr = 0x40;
+  else if (!ack) {
+    for (uint8_t a = 0x41; a <= 0x7F && !addr; a++) {
+      bool s = false;
+      bool ok = probe(a, s);
+      if (!ok && s) { Serial.println("servo: servo bus stalled, motion disabled"); return; }
+      if (a == 0x70) { if (ok) allCallSeen = true; continue; }
+      if (ok && looksLikePca(a)) addr = a;
+    }
   }
   if (addr) Serial.printf("servo: PCA9685 at 0x%02X on SDA18/SCL16 (SUBADR1/ALLCALLADR ok, MODE1 0x%02X, prescale %d), all-call 0x70 %s; ch 0/1, 50 Hz, %u..%u us\n",
                           addr, rd(addr, 0x00), rd(addr, 0xFE), allCallSeen ? "seen" : "absent", US_MIN, US_MAX);
-  else Serial.printf("servo: no PCA9685 on SDA18/SCL16 (%s) - servo control disabled\n", allCallSeen ? "0x70 answers but no register signature" : "no 0x70 all-call");
+  else Serial.println("servo: no PCA9685 on SDA18/SCL16 - face and voice only");
 }
 
 static bool init() {
@@ -109,15 +120,20 @@ static void task(void *) {
 }
 // Validates and queues a move. Returns nullptr on success, or an error string.
 static const char *request(int ch, Act act, int deg = 0) {
-  if (!addr) return busOk ? "no PCA9685 found on the servo I2C bus (SDA18/SCL16)" : "servo I2C bus failed to start";
+  if (!addr || !q) return "servos are not fitted";
   if (ch != 0 && ch != 1) return "only channels 0 and 1 are wired";
   Cmd c = { (uint8_t)ch, act, (int8_t)(deg > MAX_DEG ? MAX_DEG : deg < -MAX_DEG ? -MAX_DEG : deg) };
-  if (!q || xQueueSend(q, &c, 0) != pdTRUE) return "servo queue busy";
+  if (xQueueSend(q, &c, 0) != pdTRUE) return "servo queue busy";
   return nullptr;
 }
 static void begin() {
+#if ENABLE_SERVOS
   scan();
+  if (!addr) return;   // no queue, no task, no further I2C
   q = xQueueCreate(4, sizeof(Cmd));
   xTaskCreatePinnedToCore(task, "servo", 3072, nullptr, 1, nullptr, 1);   // core 1, prio 1: never on the audio path
+#else
+  Serial.println("servo: ENABLE_SERVOS is 0 - motion left off");
+#endif
 }
 }  // namespace servo

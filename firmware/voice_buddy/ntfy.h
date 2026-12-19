@@ -4,6 +4,7 @@
 // Modified for the Jarvis Deskbot fork: topic may come from secrets.h (NTFY_TOPIC_S) or from ntfy_topic.h.
 // The topic is never logged.
 #include <NetworkClientSecure.h>
+#include "hud.h"
 #if ENABLE_NTFY
 #include "secrets.h"
 #if __has_include("ntfy_topic.h")
@@ -40,8 +41,13 @@ static void handleLine(const char *ln) {
   String ev; if (!voice::jstr(ln, "event", ev) || ev != "message") return;
   const char *m = strstr(ln, "\"message\":\""); if (!m) return;
   String body; if (!voice::jstr(ln, "message", body, m)) return;
-  String st, tx; voice::jstr(body.c_str(), "state", st); voice::jstr(body.c_str(), "text", tx);
-  if (!st.length()) { Serial.println("work: message without state ignored"); return; }
+  String st, tx, ex;
+  voice::jstr(body.c_str(), "state", st); voice::jstr(body.c_str(), "text", tx); voice::jstr(body.c_str(), "expr", ex);
+  if (ex.length()) {
+    if (hud::command(ex.c_str())) Serial.printf("expr: ntfy %s -> %s\n", ex.c_str(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : hud::exprName()));
+    else Serial.println("expr: ntfy name ignored");
+  }
+  if (!st.length()) { if (!ex.length()) Serial.println("work: message without state ignored"); return; }
   apply(st, tx);
 }
 

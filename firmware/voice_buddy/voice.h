@@ -137,18 +137,23 @@ static bool sendSessionUpdate() {
   String j; j.reserve(6144);
   j += "{\"type\":\"session.update\",\"session\":{\"voice\":\"" XAI_VOICE "\",\"instructions\":\"";
   jesc(j, JARVIS_INSTRUCTIONS);
+  jesc(j, servo::present() ? JARVIS_SERVO_INSTRUCTIONS : JARVIS_NOSERVO_INSTRUCTIONS);
   j += "\",\"turn_detection\":{\"type\":\"server_vad\"},\"reasoning\":{\"effort\":\"none\"},\"resumption\":{\"enabled\":true},"
        "\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\","
        "\"transcription\":{\"model\":\"grok-transcribe\"}},"
-       "\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\",\"speed\":" XAI_SPEED "}},"
-       "\"tools\":[{\"type\":\"function\",\"name\":\"move_servo\","
-       "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
-       "e.g. '모터 0번 움직여봐' or 'move motor 1'. Default action is wiggle (center, +25, -25, center). Motion is limited to +/-30 degrees from center.\","
-       "\"parameters\":{\"type\":\"object\",\"properties\":{"
-       "\"channel\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"Servo channel: 0 or 1\"},"
-       "\"action\":{\"type\":\"string\",\"enum\":[\"wiggle\",\"center\",\"angle\"],\"description\":\"wiggle (default), center, or angle\"},"
-       "\"angle_deg\":{\"type\":\"number\",\"description\":\"Only for action=angle: offset from center in degrees, -30..30\"}},"
-       "\"required\":[\"channel\"]}}]}}";
+       "\"output\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000},\"transport\":\"binary\",\"speed\":" XAI_SPEED "}}";
+  // Advertise move_servo only when a driver answered at boot. Otherwise the model is not asked to move anything.
+  if (servo::present()) {
+    j += ",\"tools\":[{\"type\":\"function\",\"name\":\"move_servo\","
+         "\"description\":\"Move one of the deskbot's two hobby servos (PCA9685 channel 0 or 1). Use when the user asks to move/test motor 0 or 1, "
+         "e.g. '모터 0번 움직여봐' or 'move motor 1'. Default action is wiggle (center, +25, -25, center). Motion is limited to +/-30 degrees from center.\","
+         "\"parameters\":{\"type\":\"object\",\"properties\":{"
+         "\"channel\":{\"type\":\"integer\",\"enum\":[0,1],\"description\":\"Servo channel: 0 or 1\"},"
+         "\"action\":{\"type\":\"string\",\"enum\":[\"wiggle\",\"center\",\"angle\"],\"description\":\"wiggle (default), center, or angle\"},"
+         "\"angle_deg\":{\"type\":\"number\",\"description\":\"Only for action=angle: offset from center in degrees, -30..30\"}},"
+         "\"required\":[\"channel\"]}}]";
+  }
+  j += "}}";
   return ws.sendText(j.c_str(), j.length());
 }
 
@@ -340,6 +345,10 @@ static void task(void *) {
       setState(VS_DONE);
     }
     if (testReq && sessionReady && !responseActive) {
+      if (testMotor && !servo::present()) {
+        testReq = false; testMotor = false;
+        Serial.println("test: no PCA9685, motor test skipped");
+      } else {
       testReq = false; hadSpeech = true; lastActivity = now;
       static const char *tl = "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\","
         "\"text\":\"(audio test) Please tell me a calm story about a small desk robot, about 40 seconds long, in English.\"}]}}";
@@ -353,6 +362,7 @@ static void task(void *) {
       testShort = false; testMotor = false;
       static const char *rc = "{\"type\":\"response.create\"}";
       ws.sendText(tj, strlen(tj)); ws.sendText(rc, strlen(rc)); Serial.println("test: long reply requested");
+      }
     }
     if (state == VS_DONE && now - stateMs > 900) setState(VS_IDLE);
     if (state == VS_THINKING && !responseActive && now - stateMs > 8000) setState(VS_IDLE);    // VAD blip, no reply
