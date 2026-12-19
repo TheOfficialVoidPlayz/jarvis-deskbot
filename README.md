@@ -24,6 +24,10 @@ On boot the serial log says `servo: SDA18/SCL16 idle - no PCA9685 wired, face an
 
 When the PCA9685 and the two MG90S arrive, wire the driver to SDA 18 / SCL 16 and the servos to channels 0 and 1, then reboot the same firmware. It probes that bus once, and only then adds `move_servo` and the servo paragraph to the voice session. Set `ENABLE_SERVOS` to `0` at the top of `firmware/voice_buddy/voice_buddy.ino` if you want that probe skipped entirely. The default is `1` (detect).
 
+`REQUIRE_WAKE_WORD` in that same file defaults to `1`. Jarvis stays silent unless the utterance contains his name. Matching is case-insensitive and accepts common mishearings (`Jarvis`, `Jarvus`, `Jarvas`, `Jervis`, and a few close spellings such as `Jarvice`). Anything else produces no reply audio and no transcript turn; the face returns to idle, and the serial log prints `wake: ignored (no wake word)`. Serial `t`, `w`, and `m`, a servo or `ask_jarvis` tool follow-up, and a spoken ntfy `SAY:` reply still speak. Set `REQUIRE_WAKE_WORD` to `0` to answer every utterance.
+
+The voice session advertises xAI's built-in `web_search` and `x_search` tools, plus the on-device `ask_jarvis` function. Public lookups stay on the deskbot. Anything that needs Logen's accounts, PC, calendar, email, files, finance, Discord, or GitHub goes to the main Jarvis assistant. Setup for that bridge is in [Transcript webhook, ask_jarvis, and ntfy](#transcript-webhook-ask_jarvis-and-ntfy).
+
 ## Face
 
 The round display is a J.A.R.V.I.S. HUD: a black field (so the AMOLED pixels stay off), cyan `#00E5FF` rings and tick marks, and two glowing eyes that carry the expression. The renderer is `firmware/voice_buddy/hud.h`. It keeps the static bezel as a luminance plate in PSRAM and each frame only repaints the eyes, mouth, and the arc segments that moved, so the audio tasks keep the CPU. There is no LVGL in this sketch; the panel is driven by Arduino_GFX with partial updates. Entering sleepy or error repaints the whole disc once, because the bezel itself dims or turns amber.
@@ -62,16 +66,25 @@ expr auto
 
 `expr demo` cycles all nine. `expr auto` gives the face back to the state machine. `expr ?` prints the list. The single-key debug commands (`s0`, `s1`, `m`, `t`, `w`, `d`) are still there. `m` injects a motor test only when a PCA9685 was found; otherwise the serial log says the test was skipped.
 
-**ntfy** (the work-status feed, `ENABLE_NTFY` in `voice_buddy.ino`). A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts either a work state or an expression:
+## Touch
+
+The glass is a CST9217 on the board I2C bus (SDA 15, SCL 14, address `0x5A`, reset GPIO 40, interrupt GPIO 11), read by SensorLib's `TouchDrvCST92xx` in `firmware/voice_buddy/touch.h`. If the controller does not answer, setup logs `touch: CST9217 not found` and continues with the face and the voice.
+
+- **Drag or hold:** the eyes follow the finger and ignore the IMU gaze until you lift it.
+- **Short tap:** a brief happy face. A tap reconnects the voice session when the socket is closed, and stops playback when Jarvis is talking.
+- **Long-press (about one second):** mute or unmute the microphone. While muted, uplink audio stops, the listening dot goes out, and the face stays unimpressed until the next long-press.
+
+**ntfy** (the work-status feed). The stream starts when `NTFY_TOPIC_S` (or `ntfy_topic.h`) is non-empty. `ENABLE_NTFY` in `voice_buddy.ino` is no longer required for that. A message may include `"expr"`. `firmware/voice_buddy/jarvis_status.sh` posts a work state, an expression, or a spoken reply:
 
 ```bash
 ./firmware/voice_buddy/jarvis_status.sh thinking "Checking the calendar, Sir."
 ./firmware/voice_buddy/jarvis_status.sh happy "As you wish."
 ./firmware/voice_buddy/jarvis_status.sh demo
 ./firmware/voice_buddy/jarvis_status.sh auto
+./firmware/voice_buddy/jarvis_status.sh say "Your next meeting is at 3, Sir."
 ```
 
-`thinking`, `typing`, `wait`, `done`, and `idle` are work states: they still drive the status band, and while the voice socket is closed they also pick the face (`thinking`, `wait` → sleepy, `done` → a short happy). Any other name above is a held expression. Sending `{"expr":"auto"}` clears it.
+`thinking`, `typing`, `wait`, `done`, and `idle` are work states: they still drive the status band, and while the voice socket is closed they also pick the face (`thinking`, `wait` → sleepy, `done` → a short happy). Any other name above is a held expression. Sending `{"expr":"auto"}` clears it. A `SAY:` message, or JSON with a `"say"` field, is spoken through the voice session and briefly pulses the HUD.
 
 `firmware/face_loop` is the same face with no keys and no network. It boots into `expr demo`.
 
@@ -106,7 +119,7 @@ Prices and shop links move; the [upstream BOM](https://github.com/summer-exe/des
 Tested upstream with arduino-cli 1.5.1 and the esp32 core 3.3.10.
 
 1. Install the libraries from Waveshare's [ESP32-S3-Touch-AMOLED-1.75 examples](https://www.waveshare.com/wiki/ESP32-S3-Touch-AMOLED-1.75) (`examples/arduino/libraries`). `voice_buddy` needs `GFX_Library_for_Arduino` and `SensorLib`.
-2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored. Never commit it. You can also generate it with `python3 gen_secrets.py` from `WIFI_SSID`, `WIFI_PASSWORD`, and `XAI_API_KEY` (optional `SUMMARY_WEBHOOK_URL`, `SUMMARY_WEBHOOK_KEY`, `NTFY_TOPIC`).
+2. Copy `firmware/voice_buddy/secrets.example.h` to `firmware/voice_buddy/secrets.h` and fill in Wi-Fi and an [xAI API key](https://console.x.ai). `secrets.h` is git-ignored. Never commit it. You can also generate it with `python3 gen_secrets.py` from `WIFI_SSID`, `WIFI_PASSWORD`, and `XAI_API_KEY` (optional `SUMMARY_WEBHOOK_URL`, `SUMMARY_WEBHOOK_KEY`, `NTFY_TOPIC`). For live main-Jarvis commands, set `SUMMARY_URL_S` and `SUMMARY_KEY_S`. For spoken replies on the deskbot, also set `NTFY_TOPIC_S`.
 3. Compile and upload:
 
 ```bash
@@ -117,13 +130,28 @@ arduino-cli compile --upload -p <port> \
 
 `firmware/face_loop` is the eyes-only demo and needs no keys.
 
-A compile of `firmware/voice_buddy` with arduino-cli 1.6.1, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,287,399 bytes, 40% of the 3 MB app partition. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
+A compile of `firmware/voice_buddy` with arduino-cli 1.6.1, esp32 core 3.3.10, GFX Library for Arduino 1.6.5, and SensorLib 0.3.1 succeeds on this tree: 1,298,775 bytes, 41% of the 3 MB app partition. `firmware/face_loop` is 463,530 bytes, 14%. GFX 1.6.4 does not compile against the board manager's current 3.3.10: `spiFrequencyToClockDiv` now takes the SPI bus as well as the frequency, and 1.6.5 is the first release that matches.
 
-## Transcript webhook and ntfy
+## Transcript webhook, ask_jarvis, and ntfy
 
-These two optional paths are the bridge from the deskbot back to the main Jarvis assistant.
+These optional paths are the bridge from the deskbot back to the main Jarvis assistant.
 
-**Session transcript (`summary.h`).** When a voice websocket closes, a low-priority task POSTs the session as JSON. Set `SUMMARY_URL_S` to an `https://` URL and `SUMMARY_KEY_S` to a bearer token in `secrets.h`. Leave either empty and nothing is sent. The key and URL are not logged. The body looks like:
+**Live command (`ask_jarvis`).** When Sir asks for Gmail, Calendar, Drive, GitHub, finance, Discord, files, or Windows PC control, the voice model calls `ask_jarvis` with a `request` string. The deskbot immediately queues an HTTPS POST on a background task so the Realtime websocket keeps streaming audio. The POST goes to `SUMMARY_URL_S` with `Authorization: Bearer <SUMMARY_KEY_S>`, `Content-Type: application/json`, and the existing `WEBHOOK_ROOT_CA` in `certs.h`. The body is:
+
+```json
+{
+  "type": "command",
+  "device": "deskbot",
+  "request": "check whether Miss Potts replied",
+  "reply_topic": "your-ntfy-topic"
+}
+```
+
+`reply_topic` is `NTFY_TOPIC_S` (or the `ntfy_topic.h` override). If the topic is blank, `reply_topic` is `""` and the spoken deskbot reply channel stays off; main Jarvis can still answer in Logen's app chat. If `SUMMARY_URL_S` is empty, the tool returns `{"status":"not_configured","note":"SUMMARY_URL_S is not set in secrets.h"}`. Otherwise it returns `{"status":"dispatched","note":"Main Jarvis is handling this now and will reply shortly."}` and Jarvis says a brief acknowledgement such as "On it, Sir." That follow-up still speaks when `REQUIRE_WAKE_WORD` is `1`.
+
+**Spoken reply (`ntfy.h`).** Main Jarvis posts the answer to `https://ntfy.sh/<NTFY_TOPIC_S>`. Prefix the body with `SAY: ` (the prefix is stripped), or send JSON with `"say":"..."`. The deskbot reconnects the voice session if it has gone idle, injects a prompt telling Jarvis to speak that result concisely to Sir, and bypasses the wake-word gate for that reply. The HUD pulses happy for a moment. Leave `NTFY_TOPIC_S` empty if you do not want this channel.
+
+**Session transcript (`summary.h`).** When a voice websocket closes, a low-priority task POSTs the session as JSON. Set `SUMMARY_URL_S` to an `https://` URL and `SUMMARY_KEY_S` to a bearer token in `secrets.h`. Leave `SUMMARY_URL_S` empty and neither the transcript nor `ask_jarvis` is sent. The key and URL are not logged. The transcript body looks like:
 
 ```json
 {
@@ -138,13 +166,14 @@ These two optional paths are the bridge from the deskbot back to the main Jarvis
 
 `jarvis` is the assistant's spoken transcript (upstream called this field `mina`). `t` is seconds from the start of the session. Point `SUMMARY_URL_S` at whatever receives transcripts for the main Jarvis assistant.
 
-**Work-status feed (`ntfy.h`).** Off by default (`ENABLE_NTFY` is `0` in `voice_buddy.ino`). Set it to `1` and put your topic in `NTFY_TOPIC_S`. If `ntfy_topic.h` exists (from `ntfy_topic.txt` via `python3 gen_topic.py`), that topic wins instead. The board then keeps a long-lived `https://ntfy.sh/<topic>/json` stream open and draws `thinking`, `typing`, `wait`, `done`, or `idle` on the status band. `firmware/voice_buddy/jarvis_status.sh` posts those messages:
+**Work-status feed (`ntfy.h`).** Put your topic in `NTFY_TOPIC_S`, or generate `ntfy_topic.h` from `ntfy_topic.txt` with `python3 gen_topic.py` (that file wins when present). The board then keeps a long-lived `https://ntfy.sh/<topic>/json` stream open and draws `thinking`, `typing`, `wait`, `done`, or `idle` on the status band. `firmware/voice_buddy/jarvis_status.sh` posts those messages:
 
 ```bash
 ./firmware/voice_buddy/jarvis_status.sh thinking "Checking the calendar, Sir."
+curl -d 'SAY: Your next meeting is at 3, Sir.' "https://ntfy.sh/$NTFY_TOPIC"
 ```
 
-The main Jarvis assistant can publish on that topic while it works, and the deskbot shows it.
+The main Jarvis assistant can publish on that topic while it works, and the deskbot shows or speaks it. `secrets.example.h` leaves `SUMMARY_URL_S`, `SUMMARY_KEY_S`, and `NTFY_TOPIC_S` empty until you fill them in.
 
 ## Layout
 

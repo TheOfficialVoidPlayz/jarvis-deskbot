@@ -4,6 +4,10 @@
 #ifndef ENABLE_SERVOS
 #define ENABLE_SERVOS 1
 #endif
+// 1 (default): Jarvis answers only when that utterance contains his name. 0: every server-VAD turn.
+#ifndef REQUIRE_WAKE_WORD
+#define REQUIRE_WAKE_WORD 1
+#endif
 // Face loop + tilt (convex-lens) + dizzy-on-shake from face_loop, plus a Grok Voice realtime session ("Jarvis")
 // using the on-board ES7210 mics and ES8311 speaker. Face shows conversation states.
 // Modified for the Jarvis Deskbot fork: the spoken assistant identity is Jarvis.
@@ -14,7 +18,7 @@
 #include <Wire.h>
 #include "SensorQMI8658.hpp"
 #ifndef ENABLE_NTFY
-#define ENABLE_NTFY 0   // optional ntfy.sh work-status feed: set 1 and set NTFY_TOPIC_S in secrets.h (see README)
+#define ENABLE_NTFY 0   // optional force-on for the ntfy.sh feed. A non-empty NTFY_TOPIC_S also starts it (see README)
 #endif
 #ifndef TLS_PSRAM
 #define TLS_PSRAM 1     // route mbedTLS allocations >= 4 KB (record buffers) to PSRAM; core is built INTERNAL_MEM_ALLOC
@@ -22,6 +26,7 @@
 #include "mbedtls/platform.h"
 #include "esp_heap_caps.h"
 #include "voice.h"
+#include "touch.h"         // CST9217 on the shared I2C bus; no-op if the controller is absent
 #include "ntfy.h"          // work state + direct ntfy.sh client
 #include "narrowfont.h"    // Roboto Condensed 18 px, 4-bit alpha, proportional (gen_font.py)
 SET_LOOP_TASK_STACK_SIZE(16 * 1024);   // render + overlays + long status printf exceeded the default 8 KB
@@ -92,6 +97,9 @@ static void imuTask(void *) {
     if (aOk) { sh.acc[0] = ax; sh.acc[1] = ay; sh.acc[2] = az; }
     sh.base[0] = tilt.bx; sh.base[1] = tilt.by; sh.base[2] = tilt.bz; sh.imuUs = t1 - t0; if (dz) sh.dizzy = true;
     portEXIT_CRITICAL(&mux);
+    static uint32_t lastTouch = 0;
+    uint32_t ms = millis();
+    if (ms - lastTouch >= 20) { lastTouch = ms; touch::poll(); }   // same task as the IMU, so Wire stays single-owner
   }
 }
 
@@ -141,8 +149,9 @@ void setup() {
     qmi.enableGyroscope();
     imuOk = true; Serial.println("QMI8658 ok");
     sh.drift = 1.f;
-    xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 3, nullptr, 0);
   }
+  touch::begin();   // after the IMU probe, before the IMU task starts sharing Wire
+  if (imuOk) xTaskCreatePinnedToCore(imuTask, "imu", 6144, nullptr, 3, nullptr, 0);
   servo::begin();     // optional: one short probe of SDA18/SCL16. No task and no servo tool unless a PCA9685 answers
   if (aok) xTaskCreatePinnedToCore(audio::task, "audio", 8192, nullptr, 6, nullptr, 0);
   else { strlcpy(voice::errMsg, "audio init", sizeof(voice::errMsg)); voice::setState(VS_ERROR); }
@@ -150,11 +159,13 @@ void setup() {
   // and with lwIP's fixed 5.7 KB TCP window any late read stalls the sender -> downlink fell to ~8 kB/s < 32 kB/s real time).
   // The task blocks (delay/socket waits) whenever idle, so the face still gets the rest of core 1.
   xTaskCreatePinnedToCore(voice::task, "voice", 12288, nullptr, 3, nullptr, 1);
-  summary::begin();   // session transcript webhook: core 1, prio 1 (never on the audio path)
+  summary::begin();   // session transcript webhook + live ask_jarvis commands: core 1, prio 1 (never on the audio path)
   // work-status feed: core 1, prio 1 (= loop). NOT core 0: its TLS handshake (RSA chain verify, seconds of CPU) at prio 1 on core 0
   // starved IDLE0 next to the audio task and tripped the task watchdog (only IDLE0 is watched). Audio (core 0, prio 6) is untouched.
+  // Starts when NTFY_TOPIC_S / ntfy_topic.h is set. ENABLE_NTFY remains as a documented flag; an empty topic still stays off.
+  if (work::topicReady()) xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
 #if ENABLE_NTFY
-  xTaskCreatePinnedToCore(work::task, "ntfy", 8192, nullptr, 1, nullptr, 1);
+  else Serial.println("work: ENABLE_NTFY is 1 but the ntfy topic is empty");
 #endif
   Serial.printf("voice_buddy started, heap %u psram %u\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 }
@@ -163,6 +174,7 @@ void setup() {
 static uint8_t baseExpr(uint32_t t, hud::Input &in) {
   in.hintW = 0; in.hintX = 0; in.hintY = 0;
   VState s = voice::state;
+  if (audio::micMuted && s != VS_ERROR) return hud::EX_UNIMPRESSED;
   uint8_t e = hud::EX_IDLE;
   bool busy = false;
   switch (s) {
@@ -271,6 +283,7 @@ static void pushRegion(int x, int y, int w, int h, bool dotOn) {
 
 void loop() {
   uint32_t t = millis();
+  if (!imuOk) touch::poll();   // IMU task owns Wire while it is running
   Shared s;
   portENTER_CRITICAL(&mux); s = sh; sh.dizzy = false; portEXIT_CRITICAL(&mux);
   // work-status band: rebuild when the message, state or scroll position changes; clear 10 s after "done"
@@ -298,7 +311,18 @@ void loop() {
   in.mic = audio::micLevel;
   if (imuOk) { in.tiltX = s.ox; in.tiltY = s.oy; in.roll = s.rot; }
   if (s.dizzy) hud::poke(hud::EX_SURPRISED, 800, t);   // a shake still startles him
+  if (sayq::takePulse()) hud::poke(hud::EX_HAPPY, 900, t);   // brief HUD pulse when a spoken ntfy reply arrives
   in.base = baseExpr(t, in);
+  touch::Snap tp = touch::snapshot();
+  if (tp.down) {                       // finger wins over the IMU gaze until it lifts
+    in.tiltX = 0; in.tiltY = 0; in.hintW = 1.f; in.hintX = tp.gx; in.hintY = tp.gy;
+  }
+  if (touch::takeTap()) { voice::touchTapReq = true; hud::poke(hud::EX_HAPPY, 700, t); }
+  if (touch::takeLong()) {
+    audio::micMuted = !audio::micMuted;
+    Serial.printf("touch: long-press, mic %s\n", audio::micMuted ? "muted" : "live");
+    if (!audio::micMuted) hud::poke(hud::EX_HAPPY, 600, t);
+  }
   uint32_t tr0 = micros();
   hud::tick(in);
   bool full = hud::consumeFull();
@@ -376,13 +400,13 @@ void loop() {
   }
   if (t - lastStatus >= 2000) {
     float sec = (t - fpsT0) / 1000.f; float fps = sec > 0 ? frames / sec : 0;
-    Serial.printf("status: %s expr %s/%s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
+    Serial.printf("status: %s expr %s/%s fps %.0f render %uus push %uus | wifi %s rssi %d | ws %s session %s reconnects %u connected %us wakes %u gate %u%% dot %d mute %d touch %s es8311 %s ntfy %s/%u/%u | up %.1f kB/s (skip %u B) down %.1f kB/s play %u ms | underrun %u (tot %u) gap %ums (tot %ums) minbuf %dms netgap %ums sendmax %ums audloop %uus wr %uus late %u (tot %u) | "
                   "mic %.0f ref %.0f aec %.0f floor %.0f pass %u%% refclip %d updrop %d aec %uus/%dsmp | heap %u (min %u) psram %u\n",
       VS_NAME[voice::state], hud::exprName(), hud::demoOn() ? "demo" : (hud::overrideId() < 0 ? "auto" : "hold"),
       fps, frames ? (unsigned)(accRender / frames) : 0, frames ? (unsigned)(accPush / frames) : 0,
       WiFi.status() == WL_CONNECTED ? "up" : "down", WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0,
       voice::wsOpen ? "open" : "closed", voice::sessionReady ? "ready" : "-",
-      (unsigned)voice::reconnects, (unsigned)voice::connectedSec(), (unsigned)audio::wakes, audio::stChunks ? (unsigned)(audio::stGate * 100 / audio::stChunks) : 0, (int)dotShown, audio::codecAttempt ? (audio::codecAttempt == 1 ? "ok@1" : audio::codecAttempt == 2 ? "ok@2" : audio::codecAttempt == 3 ? "ok@3" : audio::codecAttempt == 4 ? "ok@4" : "ok@5") : "FAIL", work::streamUp ? "up" : "down", (unsigned)work::rxMsgs, (unsigned)work::reconnects,
+      (unsigned)voice::reconnects, (unsigned)voice::connectedSec(), (unsigned)audio::wakes, audio::stChunks ? (unsigned)(audio::stGate * 100 / audio::stChunks) : 0, (int)dotShown, (int)audio::micMuted, !touch::ready() ? "off" : (tp.down ? "down" : "up"), audio::codecAttempt ? (audio::codecAttempt == 1 ? "ok@1" : audio::codecAttempt == 2 ? "ok@2" : audio::codecAttempt == 3 ? "ok@3" : audio::codecAttempt == 4 ? "ok@4" : "ok@5") : "FAIL", work::streamUp ? "up" : "down", (unsigned)work::rxMsgs, (unsigned)work::reconnects,
       voice::stUp / 1024.f / sec, (unsigned)voice::stUpSkip, voice::stDown / 1024.f / sec, (unsigned)(audio::play.used() / 32),
       (unsigned)audio::stUnderrun, (unsigned)audio::totUnderrun, (unsigned)audio::stStarveMs, (unsigned)audio::totStarveMs,
       audio::stPlayMinMs == 0xFFFFFFFF ? -1 : (int)audio::stPlayMinMs, (unsigned)voice::stDownGapMax, (unsigned)voice::stSendMaxMs,
